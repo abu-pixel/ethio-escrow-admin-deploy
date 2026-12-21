@@ -24,8 +24,6 @@ COPY --from=builder /app/admin-server.ts ./admin-server.ts
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/public ./public
 
-VOLUME ["/app/data"]
-
 EXPOSE 3001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
