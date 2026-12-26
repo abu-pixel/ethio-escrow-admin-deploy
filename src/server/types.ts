@@ -130,6 +130,23 @@ export interface UserRecord {
   totpPinHash?: string;
   passwordHash: string;
   passwordSalt: string;
+  recoveryCodeHash?: string;
+  recoveryCodeSalt?: string;
+  recoveryCodeUpdatedAt?: string;
+  telegramChatId?: string;
+  telegramUsername?: string;
+  telegramLinkedAt?: string;
+  telegramLinkTokenHash?: string;
+  telegramLinkTokenSalt?: string;
+  telegramLinkTokenExpiresAt?: string;
+  telegramOtpHash?: string;
+  telegramOtpSalt?: string;
+  telegramOtpExpiresAt?: string;
+  telegramOtpSentAt?: string;
+  telegramOtpAttempts?: number;
+  passwordResetCount?: number;
+  abandonedResetCount?: number;
+  setupReleasedAt?: string;
   tokenVersion?: number;
   ratingAvg: number;
   completedCount: number;
@@ -139,9 +156,15 @@ export interface UserRecord {
   bannedReason?: string;
   bannedAt?: string;
   lastLoginAt?: string;
+  lastSeenAt?: string;
   lastLoginIp?: string;
   loginCount?: number;
   deviceResetCount?: number;
+  spamStrikeTimestamps?: string[];
+  strikeCycleHits?: string[];
+  tradeCooldownUntil?: string;
+  withdrawCooldownUntil?: string;
+  withdrawCooldownReason?: string;
   activityLog?: UserActivityEntry[];
   createdAt: string;
 }
@@ -160,6 +183,8 @@ export interface P2POfferRecord {
   minEtb: number;
   maxEtb: number;
   availableCrypto: number;
+  lockedByOffer?: boolean;
+  lockedCryptoAmount?: number;
   paymentMethods: PaymentRail[];
   isActive: boolean;
   createdAt: string;
@@ -226,6 +251,35 @@ export type CustodyVerificationType =
   | 'ETB_SMS_VERIFIED'
   | 'OPERATOR_BANK_HELD';
 
+export type ReceiptVerificationStatus =
+  | 'VERIFIED'
+  | 'MISMATCH'
+  | 'UNREACHABLE'
+  | 'MANUAL_REQUIRED'
+  | 'BLOCKED_DOMAIN';
+
+export interface ReceiptVerificationResult {
+  status: ReceiptVerificationStatus;
+  source: 'TELEBIRR_PORTAL' | 'CBE_PDF' | 'DOMAIN_GUARD' | 'MANUAL_FALLBACK';
+  checkedAt: string;
+  officialUrl?: string;
+  parsedReference?: string;
+  parsedAmountEtb?: number;
+  parsedReceiver?: string;
+  parsedSenderName?: string;
+  parsedTimestamp?: string;
+  checks: {
+    domainAllowlisted: boolean;
+    referenceMatched: boolean | null;
+    amountMatched: boolean | null;
+    receiverMatched: boolean | null;
+    senderNameMatched: boolean | null;
+    timestampAfterOrder: boolean | null;
+  };
+  summary: string;
+  mismatchReasons: string[];
+}
+
 export interface EscrowOrderRecord {
   id: string;
   onchainEscrowId: number;
@@ -262,7 +316,13 @@ export interface EscrowOrderRecord {
   proofNotes?: string;
   etbPaymentMemo?: string;
   receiptVerificationUrl?: string;
+  receiptVerification?: ReceiptVerificationResult;
   smsVerified?: boolean;
+  smsSender?: string;
+  smsSenderVerified?: boolean;
+  buyerNameMatchConfirmed?: boolean;
+  fundingSource?: 'OFFER_LOCKED' | 'DIRECT_LEDGER' | 'ONCHAIN';
+  offerSide?: 'BUY_CRYPTO' | 'SELL_CRYPTO';
   custodyVerification?: CustodyVerificationType;
   onchainTxHash?: string;
   onchainChain?: EvmChainName;
@@ -514,6 +574,8 @@ export interface PlatformAdminSettings {
   platformFrozen?: boolean;
   platformFreezeReason?: string;
   allowSandboxDemo?: boolean;
+  sandboxDemoPolicyVersion?: number;
+  seedDataPurgedVersion?: number;
   activeHoldingAccountId?: string;
   holdingAccounts: OperatorHoldingAccount[];
   feeCollectionWallets?: FeeCollectionWallet[];
@@ -534,6 +596,7 @@ export interface DatabaseState {
   p2pOffers: P2POfferRecord[];
   escrows: Record<string, EscrowOrderRecord>;
   claimableBalances: Record<string, Partial<Record<CurrencyCode, number>>>;
+  lockedBalances?: Record<string, Partial<Record<CurrencyCode, number>>>;
   withdrawals: WithdrawalRecord[];
   idempotency: Record<string, IdempotencyRecord>;
   smsBridgeEvents?: SmsBridgeEventRecord[];

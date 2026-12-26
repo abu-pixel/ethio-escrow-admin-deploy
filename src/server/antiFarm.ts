@@ -1,15 +1,17 @@
 import crypto from 'crypto';
 import type { ReceivingRails, UserRecord, UserSupportProfile } from './types.ts';
+import { resolvePersistentSecret } from './runtimeSecrets.ts';
 
 /**
  * Keyed blind-hashing secret for privacy-safe one-person uniqueness checks.
  * Uses process.env secret when set; falls back to an in-memory key per runtime.
  * Raw bank numbers, phone numbers, and ID numbers are NEVER exposed in global duplicate indexes.
  */
-const BLIND_HASH_SECRET =
-  process.env.ETHIO_ESCROW_IDENTITY_PEPPER?.trim() ||
-  process.env.ETHIO_ESCROW_JWT_SECRET?.trim() ||
-  crypto.randomBytes(32).toString('hex');
+const BLIND_HASH_SECRET = resolvePersistentSecret({
+  envKeys: ['ETHIO_ESCROW_IDENTITY_PEPPER', 'ETHIO_ESCROW_JWT_SECRET'],
+  domain: 'identity-pepper',
+  minLength: 16,
+});
 
 const DISPOSABLE_EMAIL_DOMAINS = new Set([
   '10minutemail.com',
@@ -107,7 +109,7 @@ export function normalizePaymentAccountValue(railKey: string, rawValue: string):
 }
 
 export function computePhoneBlindHash(rawPhone?: string): string | null {
-  if (!rawPhone) return null;
+  if (!rawPhone || rawPhone.includes('@')) return null;
   const norm = normalizeEthiopianPhone(rawPhone);
   if (!norm) return null;
   return blindHash('phone', norm);
@@ -313,16 +315,36 @@ export function areLikelySamePerson(
 ): boolean {
   if (!a || !b) return false;
   if (a.id === b.id) return true;
-  if (a.registeredDeviceHash && b.registeredDeviceHash && a.registeredDeviceHash === b.registeredDeviceHash) {
+  if (
+    a.registeredDeviceHash &&
+    b.registeredDeviceHash &&
+    !a.registeredDeviceHash.startsWith('bypass_') &&
+    a.registeredDeviceHash === b.registeredDeviceHash
+  ) {
     return true;
   }
-  if (a.deviceDnaHash && b.deviceDnaHash && a.deviceDnaHash === b.deviceDnaHash) {
+  if (
+    a.deviceDnaHash &&
+    b.deviceDnaHash &&
+    !a.deviceDnaHash.startsWith('bypass_') &&
+    a.deviceDnaHash === b.deviceDnaHash
+  ) {
     return true;
   }
-  if (actorDeviceHash && ((a.registeredDeviceHash === actorDeviceHash && b.registeredDeviceHash === actorDeviceHash))) {
+  if (
+    actorDeviceHash &&
+    !actorDeviceHash.startsWith('bypass_') &&
+    a.registeredDeviceHash === actorDeviceHash &&
+    b.registeredDeviceHash === actorDeviceHash
+  ) {
     return true;
   }
-  if (actorDeviceDnaHash && ((a.deviceDnaHash === actorDeviceDnaHash && b.deviceDnaHash === actorDeviceDnaHash))) {
+  if (
+    actorDeviceDnaHash &&
+    !actorDeviceDnaHash.startsWith('bypass_') &&
+    a.deviceDnaHash === actorDeviceDnaHash &&
+    b.deviceDnaHash === actorDeviceDnaHash
+  ) {
     return true;
   }
   if (

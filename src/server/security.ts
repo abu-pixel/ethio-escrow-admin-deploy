@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import type { UserRecord, UserRole } from './types.ts';
+import { resolvePersistentSecret } from './runtimeSecrets.ts';
 import {
   findUserById,
   getAdminSettings,
@@ -11,16 +12,21 @@ import {
   recordAdminAuthStrike,
   recordSecurityEvent,
   saveIdempotencyRecord,
+  syncStateFromRemoteIfStale,
 } from './store.ts';
 
-// Ephemeral fallback in memory if ETHIO_ESCROW_JWT_SECRET is not provided in env
-const RUNTIME_JWT_SECRET =
-  process.env.ETHIO_ESCROW_JWT_SECRET && process.env.ETHIO_ESCROW_JWT_SECRET.length >= 32
-    ? process.env.ETHIO_ESCROW_JWT_SECRET
-    : crypto.randomBytes(32).toString('hex');
+// Persistent signing secret: uses env var first, then deterministic DATABASE_URL HMAC on Railway, then local data/.runtime-secrets.json
+const RUNTIME_JWT_SECRET = resolvePersistentSecret({
+  envKeys: ['ETHIO_ESCROW_JWT_SECRET'],
+  domain: 'jwt-secret',
+  minLength: 32,
+});
 
-const RUNTIME_WEBHOOK_SECRET =
-  process.env.ETHIO_ESCROW_WEBHOOK_SECRET || crypto.randomBytes(32).toString('hex');
+const RUNTIME_WEBHOOK_SECRET = resolvePersistentSecret({
+  envKeys: ['ETHIO_ESCROW_WEBHOOK_SECRET'],
+  domain: 'webhook-secret',
+  minLength: 8,
+});
 
 export interface AuthTokenPayload {
   userId: string;
@@ -208,6 +214,62 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(normalized, 'base64').toString('utf8');
 }
 
+const RECOVERY_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+export function generateUserRecoveryCode(): string {
+  const bytes = crypto.randomBytes(12);
+  let chars = '';
+  for (let i = 0; i < 12; i += 1) {
+    chars += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+  }
+  return `EE-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+
+export function normalizeRecoveryCode(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cleaned.startsWith('EE') && cleaned.length === 14) {
+    return `EE-${cleaned.slice(2, 6)}-${cleaned.slice(6, 10)}-${cleaned.slice(10, 14)}`;
+  }
+  if (cleaned.length === 12) {
+    return `EE-${cleaned.slice(0, 4)}-${cleaned.slice(4, 8)}-${cleaned.slice(8, 12)}`;
+  }
+  return raw.trim().toUpperCase();
+}
+
+export function maskIdentifierHint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('@')) {
+    const [local, domain] = trimmed.split('@');
+    if (!domain) return '***';
+    const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+    return `${visible}***@${domain}`;
+  }
+  const digits = trimmed.replace(/\s+/g, '');
+  if (digits.length <= 6) return '***';
+  return `${digits.slice(0, 5)}***${digits.slice(-3)}`;
+}
+
+export function maskNameHint(raw: string): string {
+  const parts = raw
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return '';
+  return parts
+    .map((p) => (p.length <= 2 ? `${p[0]}*` : `${p.slice(0, 2)}***`))
+    .join(' ');
+}
+
+function getUserSessionTtlSeconds(): number {
+  const rawDays = Number(process.env.ETHIO_ESCROW_SESSION_TTL_DAYS);
+  const days =
+    Number.isFinite(rawDays) && rawDays >= 7 && rawDays <= 365
+      ? Math.floor(rawDays)
+      : 90; // Stay signed in for 90 days unless user signs out or security revokes
+  return 60 * 60 * 24 * days;
+}
+
 export function signAuthToken(user: UserRecord): string {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payloadObj: AuthTokenPayload = {
@@ -215,7 +277,7 @@ export function signAuthToken(user: UserRecord): string {
     role: user.role,
     kycTier: user.kycTier,
     tokenVersion: user.tokenVersion || 1,
-    exp: Math.floor(Date.now() / 1000) + 60 * 60 * 12, // 12h expiry
+    exp: Math.floor(Date.now() / 1000) + getUserSessionTtlSeconds(),
   };
   const payload = base64UrlEncode(JSON.stringify(payloadObj));
   const sig = base64UrlEncode(
@@ -391,24 +453,39 @@ export function resolveWebAuthnRp(req: Request): { rpID: string; expectedOrigin:
   return { rpID, expectedOrigin: Array.from(origins) };
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const ip = getRequestIp(req);
   const deviceHash = getDeviceFingerprintHash(req);
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
+    return res.status(401).json({ error: 'Authentication required. Missing Bearer token.', code: 'MISSING_TOKEN' });
   }
   const token = authHeader.slice(7).trim();
   const payload = verifyAuthToken(token);
   if (!payload) {
-    return res.status(401).json({ error: 'Session expired or invalid token.' });
+    return res.status(401).json({ error: 'Session expired or invalid token.', code: 'SESSION_EXPIRED' });
   }
-  const user = findUserById(payload.userId);
+  let user = findUserById(payload.userId);
+  if (!user || (user.tokenVersion || 1) !== (payload.tokenVersion || 1)) {
+    // Force a fresh remote DB check before ever returning 401 (prevents false logouts on Railway cold starts)
+    try {
+      await syncStateFromRemoteIfStale(true);
+    } catch {
+      return res.status(503).json({
+        error: 'Database is waking up. Please try again in a second—you are still signed in.',
+        code: 'DB_RETRY',
+      });
+    }
+    user = findUserById(payload.userId);
+  }
   if (!user) {
-    return res.status(401).json({ error: 'Account no longer exists.' });
+    return res.status(401).json({ error: 'Account no longer exists.', code: 'ACCOUNT_NOT_FOUND' });
   }
   if ((user.tokenVersion || 1) !== (payload.tokenVersion || 1)) {
-    return res.status(401).json({ error: 'Session has been revoked by security control. Please sign in again.' });
+    return res.status(401).json({
+      error: 'Session has been revoked by security control. Please sign in again.',
+      code: 'TOKEN_REVOKED',
+    });
   }
   const ban = isEntityBanned({ ip, deviceHash, userId: user.id });
   if (ban || user.isBanned) {

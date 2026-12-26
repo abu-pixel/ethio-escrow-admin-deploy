@@ -146,6 +146,12 @@ export interface UserProfile {
   supportProfile?: UserSupportProfile;
   kycTier: 0 | 1 | 2;
   totpEnabled: boolean;
+  hasRecoveryCode?: boolean;
+  hasTelegramLinked?: boolean;
+  telegramLinkedUsername?: string;
+  telegramLinkedAt?: string;
+  passwordResetCount?: number;
+  lastSeenAt?: string;
   ratingAvg: number;
   completedCount: number;
   isFrozen?: boolean;
@@ -153,7 +159,18 @@ export interface UserProfile {
   isBanned?: boolean;
   bannedReason?: string;
   bannedAt?: string;
+  spamStrikes24h?: number;
+  tradeCooldownUntil?: string;
+  withdrawCooldownUntil?: string;
+  withdrawCooldownReason?: string;
   createdAt: string;
+}
+
+export interface BalanceBreakdown {
+  available: Partial<Record<CurrencyCode, number>>;
+  lockedInOffers: Partial<Record<CurrencyCode, number>>;
+  lockedInEscrows: Partial<Record<CurrencyCode, number>>;
+  lockedTotal: Partial<Record<CurrencyCode, number>>;
 }
 
 export interface CounterpartySummary {
@@ -181,6 +198,8 @@ export interface P2POffer {
   minEtb: number;
   maxEtb: number;
   availableCrypto: number;
+  lockedByOffer?: boolean;
+  lockedCryptoAmount?: number;
   paymentMethods: PaymentRail[];
   isActive: boolean;
   createdAt: string;
@@ -204,6 +223,7 @@ export interface EscrowMessage {
   senderName: string;
   senderRole: UserRole;
   body: string;
+  scamWarning?: string;
   createdAt: string;
 }
 
@@ -247,6 +267,35 @@ export type CustodyVerificationType =
   | 'ETB_SMS_VERIFIED'
   | 'OPERATOR_BANK_HELD';
 
+export type ReceiptVerificationStatus =
+  | 'VERIFIED'
+  | 'MISMATCH'
+  | 'UNREACHABLE'
+  | 'MANUAL_REQUIRED'
+  | 'BLOCKED_DOMAIN';
+
+export interface ReceiptVerificationResult {
+  status: ReceiptVerificationStatus;
+  source: 'TELEBIRR_PORTAL' | 'CBE_PDF' | 'DOMAIN_GUARD' | 'MANUAL_FALLBACK';
+  checkedAt: string;
+  officialUrl?: string;
+  parsedReference?: string;
+  parsedAmountEtb?: number;
+  parsedReceiver?: string;
+  parsedSenderName?: string;
+  parsedTimestamp?: string;
+  checks: {
+    domainAllowlisted: boolean;
+    referenceMatched: boolean | null;
+    amountMatched: boolean | null;
+    receiverMatched: boolean | null;
+    senderNameMatched: boolean | null;
+    timestampAfterOrder: boolean | null;
+  };
+  summary: string;
+  mismatchReasons: string[];
+}
+
 export interface EscrowOrder {
   id: string;
   onchainEscrowId: number;
@@ -283,7 +332,13 @@ export interface EscrowOrder {
   proofNotes?: string;
   etbPaymentMemo?: string;
   receiptVerificationUrl?: string;
+  receiptVerification?: ReceiptVerificationResult;
   smsVerified?: boolean;
+  smsSender?: string;
+  smsSenderVerified?: boolean;
+  buyerNameMatchConfirmed?: boolean;
+  fundingSource?: 'OFFER_LOCKED' | 'DIRECT_LEDGER' | 'ONCHAIN';
+  offerSide?: 'BUY_CRYPTO' | 'SELL_CRYPTO';
   custodyVerification?: CustodyVerificationType;
   onchainTxHash?: string;
   onchainChain?: EvmChainName;
@@ -349,8 +404,12 @@ export interface AdminUserDirectoryEntry extends UserProfile {
   lastLoginIp?: string;
   loginCount?: number;
   deviceResetCount?: number;
+  abandonedResetCount?: number;
+  setupReleasedAt?: string;
   deviceLocked?: boolean;
   deviceDnaLocked?: boolean;
+  isIncompleteSetup?: boolean;
+  strikeCycleHits7d?: number;
   identityLockCounts?: {
     phone: boolean;
     idDocument: boolean;
@@ -358,6 +417,19 @@ export interface AdminUserDirectoryEntry extends UserProfile {
   };
   claimableBalances?: Partial<Record<CurrencyCode, number>>;
   activityLog?: UserActivityItem[];
+}
+
+export interface AdminLiveActivityItem {
+  id: string;
+  source: 'USER_ACTION' | 'SECURITY_EVENT';
+  userId?: string;
+  userName?: string;
+  identifier?: string;
+  action: string;
+  details: string;
+  severity?: 'LOW' | 'HIGH' | 'CRITICAL';
+  ipAddress?: string;
+  createdAt: string;
 }
 
 export interface AdminUserDossier {

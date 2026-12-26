@@ -6,7 +6,7 @@ COPY package*.json .npmrc ./
 RUN npm ci
 
 COPY . .
-RUN npm run lint && npm run build
+RUN npm run lint && npm run build && npm run admin:build
 
 FROM node:22-alpine AS runner
 

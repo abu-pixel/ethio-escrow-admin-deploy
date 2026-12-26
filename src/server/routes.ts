@@ -14,6 +14,7 @@ import {
   authRateLimiter,
   computeCanonicalTermsHash,
   financialRateLimiter,
+  generateUserRecoveryCode,
   generateWalletAddress,
   getDeviceDnaHashFromRequest,
   getDeviceFingerprintHash,
@@ -23,6 +24,9 @@ import {
   isEnvAdminEmailConfigured,
   isEnvAdminPasscodeConfigured,
   isEnvOwnerSealConfigured,
+  maskIdentifierHint,
+  maskNameHint,
+  normalizeRecoveryCode,
   requireActivePlatformAndUser,
   requireAdmin,
   requireAdminDeviceBinding,
@@ -32,6 +36,7 @@ import {
   signAuthToken,
   strictAdminAuthRateLimiter,
   verifyAdminAuthToken,
+  verifyAuthToken,
   verifyEnvAdminEmail,
   verifyEnvAdminPasscode,
   verifyEnvOwnerSeal,
@@ -47,9 +52,31 @@ import {
   extractReferenceFromEthiopianSms,
   getPlatformDepositAddress,
   getPublicPaymentCapabilities,
+  isTrustedEthiopianBankSmsSender,
   verifyOnchainEscrowTx,
   verifyOnchainWalletBalance,
 } from './payments.ts';
+import {
+  detectSuspiciousReceiptUrl,
+  verifyOfficialReceiptForEscrow,
+} from './receiptVerifier.ts';
+import {
+  generateTelegramLinkToken,
+  generateTelegramOtp,
+  getTelegramBotConfig,
+  isTelegramConfigured,
+  sendTelegramMessage,
+  verifyTelegramWebhookSecret,
+} from './telegram.ts';
+import {
+  buildWalletDeepLinks,
+  buildWalletLinkMessage,
+  createWalletLinkTicket,
+  isWalletTicketUsed,
+  markWalletTicketUsed,
+  resolvePublicServerOrigin,
+  verifyWalletLinkTicket,
+} from './walletBridge.ts';
 import {
   addLinkedDestination,
   adjustP2POfferLiquidity,
@@ -59,6 +86,7 @@ import {
   banUserAccount,
   clearAdminAuthStrikes,
   completeDepositIntent,
+  consumeLockedOfferBalance,
   createDepositIntent,
   createP2POffer,
   createUser,
@@ -82,8 +110,11 @@ import {
   getAdminPasskeys,
   getAdminSettings,
   getClaimableBalances,
+  getLockedBalances,
   getPublicStats,
+  getUserBalanceBreakdown,
   getUserFullDossierForAdmin,
+  isAccountIncompleteAndEmpty,
   isDepositTxHashUsedGlobally,
   isEntityBanned,
   isOnchainTxHashUsedElsewhere,
@@ -103,6 +134,7 @@ import {
   listDisputedEscrows,
   listEscrowsForUser,
   listFeeRevenues,
+  listGlobalActivityForAdmin,
   listLinkedDestinations,
   listMerchantP2POffers,
   listP2POffers,
@@ -110,20 +142,26 @@ import {
   listSmsBridgeEventsForAdmin,
   listSmsBridgeEventsForUser,
   listWithdrawals,
+  lockBalanceForOffer,
   recordAdminAuthStrike,
+  recordBuyerSpamStrike,
   recordFeeRevenue,
   recordSecurityEvent,
   recordSmsBridgeEvent,
   recordUserActivity,
+  releaseAbandonedDeviceSetup,
+  reserveP2POfferLiquidity,
   removeAdminPasskey,
   removeLinkedDestination,
   revokeAdminSession,
   revokeAllAdminSessions,
   revokeOtherAdminSessions,
   saveEscrow,
+  syncStateFromRemoteIfStale,
   syncStoreFromDisk,
   toggleP2POfferByAdmin,
   unbanEntity,
+  unlockBalanceFromOffer,
   updateAdminSettings,
   updateP2POffer,
   updateUser,
@@ -132,6 +170,7 @@ import {
   withEscrowLock,
 } from './store.ts';
 import {
+  detectWalletPasteMistake,
   extractCryptoPayloadFromScanOrPaste,
   isAssetCompatibleWithNetwork,
   maskCryptoAddress,
@@ -231,6 +270,12 @@ function sanitizeUser(u: UserRecord, includeSupportProfile = false) {
     receivingRails: u.receivingRails || {},
     kycTier: u.kycTier,
     totpEnabled: u.totpEnabled,
+    hasRecoveryCode: Boolean(u.recoveryCodeHash && u.recoveryCodeSalt),
+    hasTelegramLinked: Boolean(u.telegramChatId),
+    telegramLinkedUsername: u.telegramUsername,
+    telegramLinkedAt: u.telegramLinkedAt,
+    passwordResetCount: u.passwordResetCount || 0,
+    lastSeenAt: u.lastSeenAt || u.lastLoginAt,
     ratingAvg: u.ratingAvg,
     completedCount: u.completedCount,
     isFrozen: Boolean(u.isFrozen),
@@ -238,6 +283,12 @@ function sanitizeUser(u: UserRecord, includeSupportProfile = false) {
     isBanned: Boolean(u.isBanned),
     bannedReason: u.bannedReason,
     bannedAt: u.bannedAt,
+    spamStrikes24h: (u.spamStrikeTimestamps || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > Date.now() - 24 * 3600 * 1000
+    ).length,
+    tradeCooldownUntil: u.tradeCooldownUntil,
+    withdrawCooldownUntil: u.withdrawCooldownUntil,
+    withdrawCooldownReason: u.withdrawCooldownReason,
     createdAt: u.createdAt,
   };
   if (!includeSupportProfile) {
@@ -280,8 +331,12 @@ apiRouter.get('/p2p/my-offers', requireAuth, (req: AuthedRequest, res) => {
   res.json({ offers: listMerchantP2POffers(req.user!.userId) });
 });
 
-apiRouter.get('/counterparties', (req: AuthedRequest, res) => {
-  res.json({ counterparties: listCounterparties() });
+apiRouter.get('/counterparties', (_req: AuthedRequest, res) => {
+  const masked = listCounterparties().map((c) => ({
+    ...c,
+    identifier: maskIdentifierHint(c.identifier),
+  }));
+  res.json({ counterparties: masked });
 });
 
 const RegisterSchema = z.object({
@@ -291,6 +346,7 @@ const RegisterSchema = z.object({
   role: z.enum(['TRADER', 'MERCHANT']).default('TRADER'),
   kycTier: z.union([z.literal(0), z.literal(1)]).default(1),
   supportProfile: SupportProfileSchema.optional(),
+  replaceAbandonedSetup: z.boolean().optional(),
 });
 
 const INSTALLED_APP_RUNTIMES = new Set(['installed-pwa', 'native-mobile', 'desktop-app']);
@@ -298,6 +354,19 @@ const INSTALLED_APP_RUNTIMES = new Set(['installed-pwa', 'native-mobile', 'deskt
 function isInstalledAppRequest(req: Request): boolean {
   const runtimeHeader = (req.header('x-app-runtime') || '').trim().toLowerCase();
   return INSTALLED_APP_RUNTIMES.has(runtimeHeader);
+}
+
+function verifyUserPin(user: UserRecord, rawPin?: string): boolean {
+  if (!user.totpPinHash || !rawPin) return false;
+  const pin = rawPin.trim();
+  if (!/^\d{6}$/.test(pin)) return false;
+  if (user.totpPinHash.includes(':')) {
+    const [salt, storedHash] = user.totpPinHash.split(':');
+    return Boolean(salt && storedHash && verifyPassword(pin, salt, storedHash));
+  }
+  const candidate = crypto.createHash('sha256').update(pin).digest();
+  const stored = Buffer.from(user.totpPinHash, 'hex');
+  return stored.length === candidate.length && crypto.timingSafeEqual(candidate, stored);
 }
 
 apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
@@ -311,15 +380,16 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
 
   const parsed = RegisterSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Invalid registration details (Arbitrator role and Tier 2 KYC require Operator approval).' });
+    return res.status(400).json({ error: 'Please check your name, email/phone, and password (at least 8 characters).' });
   }
 
-  const { identifier, fullName, password, role, kycTier, supportProfile } = parsed.data;
+  const { identifier, fullName, password, role, kycTier, supportProfile, replaceAbandonedSetup } = parsed.data;
   const deviceHash = getDeviceFingerprintHash(req);
   const deviceDnaHash = getDeviceDnaHashFromRequest(req);
-  const allUsers = listAllUsers();
+  const ip = getRequestIp(req);
+  let allUsers = listAllUsers();
 
-  const onePersonConflict = checkOnePersonConflict({
+  let onePersonConflict = checkOnePersonConflict({
     users: allUsers,
     identifier,
     deviceHash,
@@ -328,11 +398,70 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
     supportProfile,
   });
 
+  // Soft, safe recovery ONLY for completely empty unfinished setups on this exact device.
+  // Never weakens protection for funded, verified, bank-bound, seed, frozen, or banned accounts!
+  if (
+    onePersonConflict &&
+    (onePersonConflict.reasonCode === 'DUPLICATE_DEVICE_KEY' ||
+      onePersonConflict.reasonCode === 'DUPLICATE_DEVICE_DNA') &&
+    onePersonConflict.matchedUserId &&
+    isAccountIncompleteAndEmpty(onePersonConflict.matchedUserId)
+  ) {
+    const matchedUser = findUserById(onePersonConflict.matchedUserId);
+    const sameDeviceConfirmed = Boolean(
+      matchedUser &&
+        ((deviceHash && matchedUser.registeredDeviceHash === deviceHash) ||
+          (deviceDnaHash && matchedUser.deviceDnaHash === deviceDnaHash))
+    );
+    if (matchedUser && sameDeviceConfirmed) {
+      if (replaceAbandonedSetup === true) {
+        const released = await releaseAbandonedDeviceSetup(
+          matchedUser.id,
+          `User restarted empty unfinished sign-up as ${identifier.trim()}`,
+          ip
+        );
+        if (released) {
+          await recordSecurityEvent({
+            severity: 'LOW',
+            type: 'ABANDONED_SETUP_REPLACED',
+            ipAddress: ip,
+            userId: matchedUser.id,
+            deviceFingerprintHash: deviceHash,
+            path: req.originalUrl,
+            details: `Released empty unfinished setup (${matchedUser.id}) so the same device could restart sign-up cleanly.`,
+            actionTaken: 'LOGGED',
+          });
+          allUsers = listAllUsers();
+          onePersonConflict = checkOnePersonConflict({
+            users: allUsers,
+            identifier,
+            deviceHash,
+            deviceDnaHash,
+            phoneNumber: supportProfile?.phoneNumber,
+            supportProfile,
+          });
+        }
+      } else {
+        return res.status(409).json({
+          error:
+            'We found an unfinished empty sign-up on this phone (no money, no bank, no trades). You can recover it right now or start fresh in one tap.',
+          reasonCode: onePersonConflict.reasonCode,
+          onePersonLock: true,
+          recoverableEmptyAccount: true,
+          matchedAccountStage: 'INCOMPLETE',
+          maskedIdentifier: maskIdentifierHint(matchedUser.identifier),
+          fullNameHint: maskNameHint(matchedUser.fullName),
+        });
+      }
+    }
+  }
+
   if (onePersonConflict) {
+    const matched = onePersonConflict.matchedUserId ? findUserById(onePersonConflict.matchedUserId) : undefined;
     await recordSecurityEvent({
       severity: 'HIGH',
       type: `ACCOUNT_FARMING_BLOCKED_${onePersonConflict.reasonCode}`,
-      ipAddress: getRequestIp(req),
+      ipAddress: ip,
       deviceFingerprintHash: deviceHash,
       path: req.originalUrl,
       details: `Blocked duplicate registration (${onePersonConflict.reasonCode}) for ${identifier.trim()}.`,
@@ -342,11 +471,15 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
       error: onePersonConflict.message,
       reasonCode: onePersonConflict.reasonCode,
       onePersonLock: true,
+      maskedIdentifier: matched ? maskIdentifierHint(matched.identifier) : undefined,
+      canRecoverAccount: Boolean(matched),
     });
   }
 
   const now = new Date().toISOString();
   const { hash, salt } = hashPassword(password);
+  const recoveryCode = generateUserRecoveryCode();
+  const recoveryHashed = hashPassword(recoveryCode);
   const phoneHash = computePhoneBlindHash(supportProfile?.phoneNumber || identifier);
   const idDocumentHash = computeIdDocumentBlindHash(supportProfile);
   const newUser: UserRecord = {
@@ -378,11 +511,17 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
     totpEnabled: false,
     passwordHash: hash,
     passwordSalt: salt,
+    recoveryCodeHash: recoveryHashed.hash,
+    recoveryCodeSalt: recoveryHashed.salt,
+    recoveryCodeUpdatedAt: now,
+    passwordResetCount: 0,
+    abandonedResetCount: 0,
     tokenVersion: 1,
     ratingAvg: 5.0,
     completedCount: 0,
     lastLoginAt: now,
-    lastLoginIp: getRequestIp(req),
+    lastSeenAt: now,
+    lastLoginIp: ip,
     loginCount: 1,
     deviceResetCount: 0,
     createdAt: now,
@@ -391,12 +530,12 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
   recordUserActivity(
     newUser,
     'REGISTER',
-    `Created account as ${role} (${identifier.trim()})`,
-    getRequestIp(req)
+    `Created account as ${role} (${identifier.trim()})${replaceAbandonedSetup ? ' after releasing empty unfinished setup' : ''}`,
+    ip
   );
   await createUser(newUser);
   const token = signAuthToken(newUser);
-  return res.status(201).json({ token, user: sanitizeUser(newUser, true) });
+  return res.status(201).json({ token, user: sanitizeUser(newUser, true), recoveryCode });
 });
 
 const LoginSchema = z.object({
@@ -404,7 +543,7 @@ const LoginSchema = z.object({
   password: z.string().min(1).max(128),
 });
 
-apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
+apiRouter.post('/auth/login', authRateLimiter, async (req, res) => {
   if (!isInstalledAppRequest(req)) {
     return res.status(403).json({
       error:
@@ -420,7 +559,9 @@ apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
 
   const user = findUserByIdentifier(parsed.data.identifier);
   if (!user || !user.passwordHash || !verifyPassword(parsed.data.password, user.passwordSalt, user.passwordHash)) {
-    return res.status(401).json({ error: 'Invalid identifier or password.' });
+    return res.status(401).json({
+      error: 'That email/phone or password did not match. Tap "Forgot email or password?" below to recover right away.',
+    });
   }
 
   const ban = isEntityBanned({
@@ -436,7 +577,6 @@ apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
   }
 
   const token = signAuthToken(user);
-  // Lazily bind canonical identity & device lock on returning accounts (only if unclaimed)
   const loginDeviceHash = getDeviceFingerprintHash(req);
   const loginDeviceDna = getDeviceDnaHashFromRequest(req);
   const loginIp = getRequestIp(req);
@@ -450,12 +590,711 @@ apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
   if (loginDeviceDna && !user.deviceDnaHash && !otherUsers.some((u) => u.deviceDnaHash === loginDeviceDna)) {
     user.deviceDnaHash = loginDeviceDna;
   }
-  user.lastLoginAt = new Date().toISOString();
+  const now = new Date().toISOString();
+  user.lastLoginAt = now;
+  user.lastSeenAt = now;
   user.lastLoginIp = loginIp;
   user.loginCount = (user.loginCount || 0) + 1;
   recordUserActivity(user, 'LOGIN', 'Signed in to the app', loginIp);
-  void updateUser(user).catch(() => undefined);
+  await updateUser(user);
   return res.json({ token, user: sanitizeUser(user, true) });
+});
+
+apiRouter.post('/auth/logout', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader?.startsWith('Bearer ')) {
+    const rawTok = authHeader.slice(7).trim();
+    const payload = verifyAuthToken(rawTok);
+    if (payload?.userId) {
+      const user = findUserById(payload.userId);
+      if (user && (user.tokenVersion || 1) === (payload.tokenVersion || 1)) {
+        user.tokenVersion = (user.tokenVersion || 1) + 1;
+        user.lastSeenAt = new Date().toISOString();
+        recordUserActivity(user, 'LOGOUT', 'Signed out cleanly (session revoked)', getRequestIp(req));
+        await updateUser(user);
+      }
+    }
+  }
+  return res.json({ loggedOut: true });
+});
+
+const LookupAccountSchema = z.object({
+  identifier: z.string().max(120).optional(),
+});
+
+/**
+ * Self-service masked account lookup ("Forgot Email / Phone / Unfinished Setup").
+ * Never leaks raw emails, phone numbers, balances, or password hashes.
+ */
+apiRouter.post('/auth/lookup-account', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to look up your account.',
+      appInstallRequired: true,
+    });
+  }
+  const parsed = LookupAccountSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please check what you typed and try again.' });
+  }
+
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  const queryId = parsed.data.identifier?.trim();
+  const allUsers = listAllUsers();
+
+  let matched: UserRecord | undefined;
+  let matchedByDevice = false;
+
+  if (queryId && queryId.length >= 4) {
+    matched = findUserByIdentifier(queryId);
+    if (!matched) {
+      const incomingPhoneHash = computePhoneBlindHash(queryId);
+      if (incomingPhoneHash) {
+        matched = allUsers.find((u) => u.identityHashes?.phoneHash === incomingPhoneHash);
+      }
+    }
+  }
+
+  if (!matched && (deviceHash || deviceDnaHash)) {
+    matched = allUsers.find(
+      (u) =>
+        (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+        (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+    );
+    if (matched) matchedByDevice = true;
+  }
+
+  if (!matched) {
+    return res.json({
+      found: false,
+      message: 'We did not find an account linked to this phone or email. You can create your account right away.',
+    });
+  }
+
+  const isSameDevice = Boolean(
+    matchedByDevice ||
+      (deviceHash && !deviceHash.startsWith('bypass_') && matched.registeredDeviceHash === deviceHash) ||
+      (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && matched.deviceDnaHash === deviceDnaHash)
+  );
+  const incomplete = isAccountIncompleteAndEmpty(matched.id);
+
+  return res.json({
+    found: true,
+    matchedByDevice: isSameDevice,
+    maskedIdentifier: maskIdentifierHint(matched.identifier),
+    fullNameHint: maskNameHint(matched.fullName),
+    hasRecoveryCode: Boolean(matched.recoveryCodeHash && matched.recoveryCodeSalt),
+    hasTelegramLinked: Boolean(matched.telegramChatId),
+    hasPin: Boolean(matched.totpEnabled),
+    isIncompleteSetup: incomplete,
+    canResetOnThisDevice: isSameDevice && !matched.isBanned,
+    canReleaseEmptySetup: isSameDevice && incomplete,
+    message: isSameDevice
+      ? 'We found your account on this device. You can reset your password instantly right here.'
+      : matched.telegramChatId
+      ? 'We found your account. Send a 6-digit code to your linked Telegram or enter your Backup Recovery Code.'
+      : 'We found your account. For your safety, enter your saved Backup Recovery Code to reset your password on a new device.',
+  });
+});
+
+const ResetPasswordSchema = z.object({
+  identifier: z.string().max(120).optional(),
+  fullName: z.string().max(80).optional(),
+  recoveryCode: z.string().max(40).optional(),
+  telegramOtp: z.string().max(12).optional(),
+  pin: z.string().max(12).optional(),
+  newPassword: z.string().min(8).max(128),
+});
+
+/**
+ * Hijack-proof self-service password reset.
+ * Allowed ONLY via:
+ *   1) Valid scrypt-hashed Backup Recovery Code (works from ANY device), OR
+ *   2) Same bound device (deviceHash or deviceDnaHash matches) + matching full name (and 6-digit PIN if enabled).
+ * Never lets a stranger on another device take over someone's account!
+ */
+apiRouter.post('/auth/reset-password', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to reset your password.',
+      appInstallRequired: true,
+    });
+  }
+  const parsed = ResetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please enter a new password with at least 8 characters.' });
+  }
+
+  const ip = getRequestIp(req);
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  const queryId = parsed.data.identifier?.trim();
+  const providedCode = parsed.data.recoveryCode?.trim()
+    ? normalizeRecoveryCode(parsed.data.recoveryCode)
+    : '';
+  const providedTelegramOtp = (parsed.data.telegramOtp || '').replace(/\D/g, '').trim();
+  const allUsers = listAllUsers();
+
+  let target: UserRecord | undefined;
+  if (queryId && queryId.length >= 4) {
+    target = findUserByIdentifier(queryId);
+    if (!target) {
+      const incomingPhoneHash = computePhoneBlindHash(queryId);
+      if (incomingPhoneHash) {
+        target = allUsers.find((u) => u.identityHashes?.phoneHash === incomingPhoneHash);
+      }
+    }
+  }
+  if (!target && (deviceHash || deviceDnaHash)) {
+    target = allUsers.find(
+      (u) =>
+        (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+        (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+    );
+  }
+
+  if (!target) {
+    return res.status(404).json({
+      error: 'We could not find that account. Try checking this phone first or double-checking your email/phone.',
+    });
+  }
+
+  const ban = isEntityBanned({ ip, deviceHash, userId: target.id });
+  if (target.isBanned || ban) {
+    return res.status(403).json({
+      error: `Account permanently banned (${target.bannedReason || ban?.reason || 'Security policy violation'}).`,
+      banned: true,
+    });
+  }
+
+  const isSameDevice = Boolean(
+    (deviceHash && !deviceHash.startsWith('bypass_') && target.registeredDeviceHash === deviceHash) ||
+      (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && target.deviceDnaHash === deviceDnaHash)
+  );
+
+  let verifiedMethod: 'RECOVERY_CODE' | 'TELEGRAM_OTP' | 'SAME_DEVICE' | null = null;
+
+  if (providedTelegramOtp) {
+    const expMs = target.telegramOtpExpiresAt ? new Date(target.telegramOtpExpiresAt).getTime() : 0;
+    const attempts = target.telegramOtpAttempts || 0;
+    if (!target.telegramOtpHash || !target.telegramOtpSalt || !expMs || Date.now() > expMs) {
+      target.telegramOtpHash = undefined;
+      target.telegramOtpSalt = undefined;
+      target.telegramOtpExpiresAt = undefined;
+      target.telegramOtpAttempts = 0;
+      await updateUser(target);
+      return res.status(403).json({
+        error: 'That Telegram code expired. Tap "Send 6-Digit Code to Telegram" to get a fresh one.',
+      });
+    }
+    if (attempts >= 5) {
+      target.telegramOtpHash = undefined;
+      target.telegramOtpSalt = undefined;
+      target.telegramOtpExpiresAt = undefined;
+      target.telegramOtpAttempts = 0;
+      await updateUser(target);
+      return res.status(403).json({
+        error: 'Too many wrong guesses. Request a brand-new 6-digit code in Telegram.',
+      });
+    }
+    if (
+      /^\d{6}$/.test(providedTelegramOtp) &&
+      verifyPassword(providedTelegramOtp, target.telegramOtpSalt, target.telegramOtpHash)
+    ) {
+      verifiedMethod = 'TELEGRAM_OTP';
+    } else {
+      target.telegramOtpAttempts = attempts + 1;
+      if (target.telegramOtpAttempts >= 5) {
+        target.telegramOtpHash = undefined;
+        target.telegramOtpSalt = undefined;
+        target.telegramOtpExpiresAt = undefined;
+        target.telegramOtpAttempts = 0;
+      }
+      await updateUser(target);
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'ACCOUNT_RECOVERY_BAD_TELEGRAM_OTP',
+        ipAddress: ip,
+        userId: target.id,
+        deviceFingerprintHash: deviceHash,
+        path: req.originalUrl,
+        details: `Rejected password reset due to invalid Telegram OTP for ${target.id}.`,
+        actionTaken: 'BLOCKED',
+      });
+      return res.status(403).json({
+        error: 'That 6-digit Telegram code did not match. Please double-check your latest message.',
+      });
+    }
+  } else if (providedCode) {
+    if (
+      target.recoveryCodeHash &&
+      target.recoveryCodeSalt &&
+      verifyPassword(providedCode, target.recoveryCodeSalt, target.recoveryCodeHash)
+    ) {
+      verifiedMethod = 'RECOVERY_CODE';
+    } else {
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'ACCOUNT_RECOVERY_BAD_CODE',
+        ipAddress: ip,
+        userId: target.id,
+        deviceFingerprintHash: deviceHash,
+        path: req.originalUrl,
+        details: `Rejected password reset due to invalid Backup Recovery Code for ${target.id}.`,
+        actionTaken: 'BLOCKED',
+      });
+      return res.status(403).json({
+        error: 'That Backup Recovery Code did not match. Please double-check the letters and try again.',
+      });
+    }
+  } else if (isSameDevice) {
+    const providedName = (parsed.data.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const storedName = target.fullName.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!providedName || providedName !== storedName) {
+      return res.status(403).json({
+        error: 'Please enter the exact full name saved on this account to confirm it is you.',
+      });
+    }
+    if (target.totpEnabled && target.totpPinHash) {
+      if (!verifyUserPin(target, parsed.data.pin)) {
+        return res.status(403).json({
+          error: 'Please enter your 6-digit security PIN to reset your password safely.',
+        });
+      }
+    }
+    verifiedMethod = 'SAME_DEVICE';
+  } else {
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: 'ACCOUNT_RECOVERY_BLOCKED_NEW_DEVICE',
+      ipAddress: ip,
+      userId: target.id,
+      deviceFingerprintHash: deviceHash,
+      path: req.originalUrl,
+      details: `Blocked password reset attempt from unrecognized device for ${target.id} (no recovery proof provided).`,
+      actionTaken: 'BLOCKED',
+    });
+    return res.status(403).json({
+      error:
+        'For your safety, we cannot reset your password from a different phone without your Telegram code or Backup Recovery Code.',
+    });
+  }
+
+  const now = new Date().toISOString();
+  const nextPass = hashPassword(parsed.data.newPassword);
+  const freshRecoveryCode = generateUserRecoveryCode();
+  const freshRecoveryHashed = hashPassword(freshRecoveryCode);
+
+  target.passwordHash = nextPass.hash;
+  target.passwordSalt = nextPass.salt;
+  target.recoveryCodeHash = freshRecoveryHashed.hash;
+  target.recoveryCodeSalt = freshRecoveryHashed.salt;
+  target.recoveryCodeUpdatedAt = now;
+  target.telegramOtpHash = undefined;
+  target.telegramOtpSalt = undefined;
+  target.telegramOtpExpiresAt = undefined;
+  target.telegramOtpAttempts = 0;
+  target.tokenVersion = (target.tokenVersion || 1) + 1;
+  target.passwordResetCount = (target.passwordResetCount || 0) + 1;
+  target.withdrawCooldownUntil = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+  target.withdrawCooldownReason = 'Password was recently reset (12-hour safety hold on withdrawals).';
+  target.lastLoginAt = now;
+  target.lastSeenAt = now;
+  target.lastLoginIp = ip;
+
+  // Bind new device cleanly when recovered via Telegram OTP or Backup Recovery Code
+  if (verifiedMethod === 'RECOVERY_CODE' || verifiedMethod === 'TELEGRAM_OTP') {
+    const others = listAllUsers().filter((u) => u.id !== target!.id);
+    if (deviceHash && !deviceHash.startsWith('bypass_') && !others.some((u) => u.registeredDeviceHash === deviceHash)) {
+      target.registeredDeviceHash = deviceHash;
+    }
+    if (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && !others.some((u) => u.deviceDnaHash === deviceDnaHash)) {
+      target.deviceDnaHash = deviceDnaHash;
+    }
+  }
+
+  recordUserActivity(
+    target,
+    'PASSWORD_RESET',
+    `Reset password via ${
+      verifiedMethod === 'TELEGRAM_OTP'
+        ? 'Telegram 6-digit code'
+        : verifiedMethod === 'RECOVERY_CODE'
+        ? 'Backup Recovery Code'
+        : 'same-device check'
+    }; all old sessions revoked`,
+    ip
+  );
+  await updateUser(target);
+
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'USER_PASSWORD_RESET',
+    ipAddress: ip,
+    userId: target.id,
+    deviceFingerprintHash: deviceHash,
+    path: req.originalUrl,
+    details: `${target.fullName} reset their password securely via ${verifiedMethod}. Old sessions signed out.`,
+    actionTaken: 'LOGGED',
+  });
+
+  const token = signAuthToken(target);
+  return res.json({
+    token,
+    user: sanitizeUser(target, true),
+    recoveryCode: freshRecoveryCode,
+    message:
+      'Your password is updated and you are signed back in. Save your new Backup Recovery Code somewhere safe.',
+  });
+});
+
+apiRouter.post('/auth/recovery-code/rotate', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  const now = new Date().toISOString();
+  const recoveryCode = generateUserRecoveryCode();
+  const hashed = hashPassword(recoveryCode);
+  user.recoveryCodeHash = hashed.hash;
+  user.recoveryCodeSalt = hashed.salt;
+  user.recoveryCodeUpdatedAt = now;
+  user.lastSeenAt = now;
+  recordUserActivity(
+    user,
+    'RECOVERY_CODE_ROTATED',
+    'Generated a new Backup Recovery Code (previous code invalidated)',
+    getRequestIp(req)
+  );
+  await updateUser(user);
+  return res.json({
+    recoveryCode,
+    user: sanitizeUser(user, true),
+    message: 'New Backup Recovery Code ready. Write it down or save it safely—your old code no longer works.',
+  });
+});
+
+apiRouter.get('/auth/telegram/status', (_req, res) => {
+  const cfg = getTelegramBotConfig();
+  return res.json({
+    enabled: isTelegramConfigured(),
+    botUsername: cfg.botUsername || null,
+  });
+});
+
+apiRouter.post('/auth/telegram/link/start', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response) => {
+  if (!isTelegramConfigured()) {
+    return res.status(503).json({
+      error: 'Telegram recovery is not turned on yet on this server.',
+    });
+  }
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  const cfg = getTelegramBotConfig();
+  const rawToken = generateTelegramLinkToken();
+  const hashed = hashPassword(rawToken);
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+  user.telegramLinkTokenHash = hashed.hash;
+  user.telegramLinkTokenSalt = hashed.salt;
+  user.telegramLinkTokenExpiresAt = expiresAt;
+  user.lastSeenAt = new Date().toISOString();
+  await updateUser(user);
+
+  return res.json({
+    linkUrl: `https://t.me/${cfg.botUsername}?start=${rawToken}`,
+    botUsername: cfg.botUsername,
+    expiresAt,
+    alreadyLinked: Boolean(user.telegramChatId),
+  });
+});
+
+apiRouter.post('/auth/telegram/unlink', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  user.telegramChatId = undefined;
+  user.telegramUsername = undefined;
+  user.telegramLinkedAt = undefined;
+  user.telegramLinkTokenHash = undefined;
+  user.telegramLinkTokenSalt = undefined;
+  user.telegramLinkTokenExpiresAt = undefined;
+  user.telegramOtpHash = undefined;
+  user.telegramOtpSalt = undefined;
+  user.telegramOtpExpiresAt = undefined;
+  user.telegramOtpAttempts = 0;
+  recordUserActivity(user, 'TELEGRAM_UNLINKED', 'Unlinked Telegram backup recovery', getRequestIp(req));
+  await updateUser(user);
+
+  return res.json({
+    unlinked: true,
+    user: sanitizeUser(user, true),
+    message: 'Telegram recovery unlinked from your account.',
+  });
+});
+
+const TelegramSendOtpSchema = z.object({
+  identifier: z.string().max(120).optional(),
+});
+
+apiRouter.post('/auth/telegram/send-otp', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to request a recovery code.',
+      appInstallRequired: true,
+    });
+  }
+  if (!isTelegramConfigured()) {
+    return res.status(503).json({
+      error: 'Telegram recovery is not turned on yet on this server. Use Same Phone or Backup Recovery Code.',
+    });
+  }
+  const parsed = TelegramSendOtpSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please check what you typed and try again.' });
+  }
+
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  const queryId = parsed.data.identifier?.trim();
+  const allUsers = listAllUsers();
+
+  let target: UserRecord | undefined;
+  if (queryId && queryId.length >= 4) {
+    target = findUserByIdentifier(queryId);
+    if (!target) {
+      const incomingPhoneHash = computePhoneBlindHash(queryId);
+      if (incomingPhoneHash) {
+        target = allUsers.find((u) => u.identityHashes?.phoneHash === incomingPhoneHash);
+      }
+    }
+  }
+  if (!target && (deviceHash || deviceDnaHash)) {
+    target = allUsers.find(
+      (u) =>
+        (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+        (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+    );
+  }
+
+  // Neutral response protects against account enumeration if user is missing or unlinked
+  const neutralMsg = 'If that account has Telegram linked, we sent a 6-digit recovery code to your Telegram bot chat.';
+  if (!target || !target.telegramChatId || target.isBanned) {
+    return res.json({ sent: true, cooldownSeconds: 60, message: neutralMsg });
+  }
+
+  const lastSentMs = target.telegramOtpSentAt ? new Date(target.telegramOtpSentAt).getTime() : 0;
+  const elapsedSec = lastSentMs ? Math.floor((Date.now() - lastSentMs) / 1000) : 999;
+  if (elapsedSec < 60) {
+    const wait = 60 - elapsedSec;
+    return res.status(429).json({
+      error: `Please wait ${wait} second${wait === 1 ? '' : 's'} before requesting another Telegram code.`,
+      cooldownSeconds: wait,
+    });
+  }
+
+  const otp = generateTelegramOtp();
+  const hashed = hashPassword(otp);
+  const nowIso = new Date().toISOString();
+  const expIso = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+  target.telegramOtpHash = hashed.hash;
+  target.telegramOtpSalt = hashed.salt;
+  target.telegramOtpExpiresAt = expIso;
+  target.telegramOtpSentAt = nowIso;
+  target.telegramOtpAttempts = 0;
+  await updateUser(target);
+
+  const sendRes = await sendTelegramMessage(
+    target.telegramChatId,
+    `Your Ethio-Escrow recovery code is: ${otp}\n\nThis code expires in 10 minutes. Never share this code with anyone, including support.`
+  );
+  if (!sendRes.ok) {
+    target.telegramOtpHash = undefined;
+    target.telegramOtpSalt = undefined;
+    target.telegramOtpExpiresAt = undefined;
+    await updateUser(target);
+    return res.status(502).json({
+      error: 'Could not deliver the Telegram message right now. Open your Telegram bot chat once and try again.',
+    });
+  }
+
+  recordUserActivity(target, 'TELEGRAM_OTP_SENT', 'Sent 6-digit recovery code to linked Telegram chat', getRequestIp(req));
+  await updateUser(target);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'TELEGRAM_RECOVERY_OTP_SENT',
+    ipAddress: getRequestIp(req),
+    userId: target.id,
+    deviceFingerprintHash: deviceHash,
+    path: req.originalUrl,
+    details: `Sent 6-digit recovery OTP to linked Telegram for ${target.id}.`,
+    actionTaken: 'LOGGED',
+  });
+
+  return res.json({ sent: true, cooldownSeconds: 60, message: neutralMsg });
+});
+
+const TelegramUpdateSchema = z.object({
+  message: z
+    .object({
+      text: z.string().optional(),
+      chat: z.object({
+        id: z.union([z.number(), z.string()]),
+        type: z.string().optional(),
+        username: z.string().optional(),
+      }),
+      from: z
+        .object({
+          username: z.string().optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+
+apiRouter.post('/webhooks/telegram', authRateLimiter, async (req, res) => {
+  if (!isTelegramConfigured() || !verifyTelegramWebhookSecret(req.header('x-telegram-bot-api-secret-token'))) {
+    return res.status(401).json({ error: 'Unauthorized Telegram webhook.' });
+  }
+
+  const parsed = TelegramUpdateSchema.safeParse(req.body ?? {});
+  if (!parsed.success || !parsed.data.message) {
+    return res.json({ ok: true });
+  }
+
+  const msg = parsed.data.message;
+  if (msg.chat.type && msg.chat.type !== 'private') {
+    return res.json({ ok: true });
+  }
+
+  const chatId = String(msg.chat.id);
+  const text = (msg.text || '').trim();
+  const tgUsername = msg.from?.username || msg.chat.username || undefined;
+
+  if (!text.startsWith('/start ')) {
+    if (text === '/start' || text === '/help') {
+      await sendTelegramMessage(
+        chatId,
+        'Welcome to Ethio-Escrow Recovery Bot.\n\nTo link your account, open the Ethio-Escrow app -> Account -> Tap "Link Telegram" -> press Start.'
+      );
+    }
+    return res.json({ ok: true });
+  }
+
+  const tokenArg = text.slice(7).trim();
+  if (!tokenArg.startsWith('tg_') || tokenArg.length < 20) {
+    await sendTelegramMessage(
+      chatId,
+      'That link looks incomplete or expired. Open the Ethio-Escrow app -> Account -> Tap "Link Telegram" to get a fresh link.'
+    );
+    return res.json({ ok: true });
+  }
+
+  const nowMs = Date.now();
+  const allUsers = listAllUsers();
+  const matched = allUsers.find((u) => {
+    if (!u.telegramLinkTokenHash || !u.telegramLinkTokenSalt || !u.telegramLinkTokenExpiresAt) return false;
+    const expMs = new Date(u.telegramLinkTokenExpiresAt).getTime();
+    if (!expMs || nowMs > expMs) return false;
+    return verifyPassword(tokenArg, u.telegramLinkTokenSalt, u.telegramLinkTokenHash);
+  });
+
+  if (!matched) {
+    await sendTelegramMessage(
+      chatId,
+      'That link expired or was already used. Open the Ethio-Escrow app -> Account -> Tap "Link Telegram" to get a new one.'
+    );
+    return res.json({ ok: true });
+  }
+
+  const takenByOther = allUsers.find((u) => u.id !== matched.id && u.telegramChatId === chatId);
+  if (takenByOther) {
+    await sendTelegramMessage(
+      chatId,
+      'This Telegram account is already linked to another Ethio-Escrow account. One Telegram account can only protect one profile.'
+    );
+    return res.json({ ok: true });
+  }
+
+  const nowIso = new Date().toISOString();
+  matched.telegramChatId = chatId;
+  matched.telegramUsername = tgUsername;
+  matched.telegramLinkedAt = nowIso;
+  matched.telegramLinkTokenHash = undefined;
+  matched.telegramLinkTokenSalt = undefined;
+  matched.telegramLinkTokenExpiresAt = undefined;
+  matched.lastSeenAt = nowIso;
+  recordUserActivity(
+    matched,
+    'TELEGRAM_LINKED',
+    `Linked Telegram backup recovery${tgUsername ? ` (@${tgUsername})` : ''}`,
+    getRequestIp(req)
+  );
+  await updateUser(matched);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'TELEGRAM_ACCOUNT_LINKED',
+    ipAddress: getRequestIp(req),
+    userId: matched.id,
+    path: req.originalUrl,
+    details: `${matched.fullName} linked a Telegram chat for free 6-digit recovery OTPs.`,
+    actionTaken: 'LOGGED',
+  });
+
+  await sendTelegramMessage(
+    chatId,
+    `Linked successfully to your Ethio-Escrow account (${maskIdentifierHint(matched.identifier)}).\n\nIf you ever forget your email, password, or lose your phone, choose "Telegram Code" in the Recover tab to get back in safely.`
+  );
+  return res.json({ ok: true });
+});
+
+apiRouter.post('/auth/release-abandoned-device', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to continue.',
+      appInstallRequired: true,
+    });
+  }
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  if (!deviceHash && !deviceDnaHash) {
+    return res.status(400).json({ error: 'Could not read this device identifier.' });
+  }
+  const allUsers = listAllUsers();
+  const matched = allUsers.find(
+    (u) =>
+      (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+      (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+  );
+  if (!matched) {
+    return res.json({ released: false, message: 'No unfinished setup is linked to this device.' });
+  }
+  if (!isAccountIncompleteAndEmpty(matched.id)) {
+    return res.status(409).json({
+      error:
+        'This phone is linked to a real active account with saved info or history. Please use "Forgot email or password?" to recover it safely.',
+      recoverableEmptyAccount: false,
+      maskedIdentifier: maskIdentifierHint(matched.identifier),
+    });
+  }
+  const ip = getRequestIp(req);
+  await releaseAbandonedDeviceSetup(matched.id, 'User released empty unfinished setup from recovery menu', ip);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ABANDONED_SETUP_REPLACED',
+    ipAddress: ip,
+    userId: matched.id,
+    deviceFingerprintHash: deviceHash,
+    path: req.originalUrl,
+    details: `User released empty unfinished setup (${matched.id}) on the same device.`,
+    actionTaken: 'LOGGED',
+  });
+  return res.json({
+    released: true,
+    message: 'Unfinished setup cleared. You can now create your account cleanly on this phone.',
+  });
 });
 
 const SandboxSchema = z.object({
@@ -516,10 +1355,15 @@ apiRouter.post('/auth/sandbox', authRateLimiter, async (req, res) => {
 apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
   const user = findUserById(req.user!.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
+  const remainingSeconds = (req.user?.exp || 0) - Math.floor(Date.now() / 1000);
+  const refreshedToken = remainingSeconds < 60 * 60 * 24 * 89 ? signAuthToken(user) : undefined;
   return res.json({
     user: sanitizeUser(user, true),
     claimableBalances: getClaimableBalances(user.id),
+    lockedBalances: getLockedBalances(user.id),
+    balanceBreakdown: getUserBalanceBreakdown(user.id),
     withdrawals: listWithdrawals(user.id),
+    ...(refreshedToken ? { refreshedToken } : {}),
   });
 });
 
@@ -545,6 +1389,16 @@ apiRouter.delete('/auth/me', requireAuth, async (req: AuthedRequest, res: Respon
     });
   }
 
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'USER_ACCOUNT_DELETED',
+    ipAddress: getRequestIp(req),
+    userId: user.id,
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `${user.fullName} (${user.identifier}) permanently deleted their own account after clearing balances and active trades.`,
+    actionTaken: 'LOGGED',
+  });
   await deleteUserAccount(user.id);
   return res.json({ deleted: true });
 });
@@ -553,7 +1407,7 @@ const KycPinSchema = z.object({
   kycTier: z.union([z.literal(0), z.literal(1)]).optional(),
   enablePin: z.string().regex(/^\d{6}$/).optional(),
   disablePin: z.boolean().optional(),
-  walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
+  walletAddress: z.string().min(10).max(300).optional(),
   receivingRails: z
     .object({
       telebirr: z.string().max(80).optional(),
@@ -623,11 +1477,33 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
       }
     : user.supportProfile;
 
-  // Enforce global One-Person uniqueness on wallet, Telebirr/bank numbers, phone, and ID document
+  let normalizedEvmWallet: string | undefined;
+  if (parsed.data.walletAddress !== undefined) {
+    const mistake = detectWalletPasteMistake(parsed.data.walletAddress);
+    if (mistake) {
+      return res.status(400).json({ error: mistake.message });
+    }
+    const extracted = extractCryptoPayloadFromScanOrPaste(parsed.data.walletAddress);
+    if (!extracted || !/^0x[a-fA-F0-9]{40}$/.test(extracted.address)) {
+      return res.status(400).json({
+        error:
+          'We could not find a valid 0x wallet address in what you pasted. Copy just your 0x... address and try again (or use TRC-20 / Bitcoin directly from the Bind Wallet card).',
+      });
+    }
+    const evmCheck = validateAndNormalizeCryptoAddress(extracted.address, 'ETHEREUM');
+    if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+      return res.status(400).json({
+        error: evmCheck.reason || 'That 0x wallet address is invalid. Please copy it again.',
+      });
+    }
+    normalizedEvmWallet = evmCheck.normalizedAddress;
+  }
+
+  // Enforce global One-Person uniqueness on wallet (primary + linkedDestinations), Telebirr/bank numbers, phone, and ID document
   const profileConflict = checkOnePersonConflict({
     users: listAllUsers(),
     excludeUserId: user.id,
-    walletAddress: parsed.data.walletAddress,
+    walletAddress: normalizedEvmWallet,
     receivingRails: parsed.data.receivingRails ? nextRails : undefined,
     phoneNumber: parsed.data.supportProfile?.phoneNumber,
     supportProfile: parsed.data.supportProfile ? nextSupportProfile : undefined,
@@ -649,9 +1525,33 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
       onePersonLock: true,
     });
   }
+  if (normalizedEvmWallet) {
+    const crossOwner = findGlobalAddressOwner(normalizedEvmWallet, 'ETHEREUM');
+    if (crossOwner && crossOwner.ownerUserId !== user.id) {
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+        ipAddress: getRequestIp(req),
+        userId: user.id,
+        deviceFingerprintHash: getDeviceFingerprintHash(req),
+        path: req.originalUrl,
+        details: `Blocked attempt by ${user.fullName} to bind an EVM address already linked to ${crossOwner.ownerName}.`,
+        actionTaken: 'BLOCKED',
+      });
+      return res.status(409).json({
+        error:
+          'This crypto wallet address is already linked to another Ethio-Escrow account. One person may only have one account.',
+        reasonCode: 'DUPLICATE_WALLET',
+        onePersonLock: true,
+      });
+    }
+  }
 
-  if (parsed.data.walletAddress) {
-    user.walletAddress = parsed.data.walletAddress;
+  if (normalizedEvmWallet) {
+    if (user.walletAddress?.toLowerCase() !== normalizedEvmWallet.toLowerCase()) {
+      user.walletVerified = false;
+    }
+    user.walletAddress = normalizedEvmWallet;
   }
   if (parsed.data.receivingRails) {
     user.receivingRails = nextRails;
@@ -721,23 +1621,27 @@ apiRouter.post('/auth/move-device', requireAuth, authRateLimiter, async (req: Au
   const newDeviceDna = getDeviceDnaHashFromRequest(req);
   const otherUsers = listAllUsers().filter((u) => u.id !== user.id);
 
-  if (newDeviceHash && otherUsers.some((u) => u.registeredDeviceHash === newDeviceHash)) {
+  if (newDeviceHash && !newDeviceHash.startsWith('bypass_') && otherUsers.some((u) => u.registeredDeviceHash === newDeviceHash)) {
     return res.status(409).json({
       error: 'This phone already belongs to another account. One person can only use one account.',
     });
   }
-  if (newDeviceDna && otherUsers.some((u) => u.deviceDnaHash === newDeviceDna)) {
+  if (newDeviceDna && !newDeviceDna.startsWith('bypass_') && otherUsers.some((u) => u.deviceDnaHash === newDeviceDna)) {
     return res.status(409).json({
       error: 'This device hardware already belongs to another account. One person can only use one account.',
     });
   }
 
+  const now = new Date().toISOString();
   const ip = getRequestIp(req);
   user.tokenVersion = (user.tokenVersion || 1) + 1;
-  if (newDeviceHash) user.registeredDeviceHash = newDeviceHash;
-  if (newDeviceDna) user.deviceDnaHash = newDeviceDna;
+  if (newDeviceHash && !newDeviceHash.startsWith('bypass_')) user.registeredDeviceHash = newDeviceHash;
+  if (newDeviceDna && !newDeviceDna.startsWith('bypass_')) user.deviceDnaHash = newDeviceDna;
   user.deviceResetCount = (user.deviceResetCount || 0) + 1;
-  user.lastLoginAt = new Date().toISOString();
+  user.withdrawCooldownUntil = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+  user.withdrawCooldownReason = 'Account was recently moved to a new phone (12-hour safety hold on withdrawals).';
+  user.lastLoginAt = now;
+  user.lastSeenAt = now;
   user.lastLoginIp = ip;
   recordUserActivity(
     user,
@@ -770,12 +1674,112 @@ const CreateOfferSchema = z.object({
   side: z.enum(['BUY_CRYPTO', 'SELL_CRYPTO']),
   cryptoAsset: z.enum(['USDT', 'USDC', 'ETH', 'BTC']),
   chain: z.enum(['Polygon', 'Arbitrum', 'Tron TRC-20', 'Ethereum', 'BSC']),
-  priceEtbPerUnit: z.number().finite().positive(),
-  minEtb: z.number().finite().positive(),
-  maxEtb: z.number().finite().positive(),
-  availableCrypto: z.number().finite().positive(),
+  priceEtbPerUnit: z.number().finite().positive().max(100_000_000),
+  minEtb: z.number().finite().positive().max(100_000_000_000),
+  maxEtb: z.number().finite().positive().max(100_000_000_000),
+  availableCrypto: z.number().finite().positive().max(100_000_000),
   paymentMethods: z.array(z.enum(PAYMENT_RAILS)).min(1).max(12),
+  confirmExtremePrice: z.boolean().optional(),
 });
+
+const DEFAULT_PRICE_BOUNDS_ETB: Record<'USDT' | 'USDC' | 'ETH' | 'BTC', [number, number]> = {
+  USDT: [50, 400],
+  USDC: [50, 400],
+  ETH: [50_000, 2_500_000],
+  BTC: [2_000_000, 50_000_000],
+};
+
+function notifyUserTelegram(userId: string, text: string): void {
+  if (!isTelegramConfigured()) return;
+  const target = findUserById(userId);
+  if (!target?.telegramChatId) return;
+  void sendTelegramMessage(target.telegramChatId, text).catch(() => {});
+}
+
+function checkOfferPriceSanity(
+  cryptoAsset: 'USDT' | 'USDC' | 'ETH' | 'BTC',
+  priceEtbPerUnit: number,
+  excludeOfferId?: string
+): { ok: true } | { ok: false; hardBlock: boolean; message: string; referencePrice?: number } {
+  const peers = listP2POffers()
+    .filter((o) => o.cryptoAsset === cryptoAsset && o.id !== excludeOfferId && o.priceEtbPerUnit > 0)
+    .map((o) => o.priceEtbPerUnit)
+    .sort((a, b) => a - b);
+
+  if (peers.length > 0) {
+    const mid = Math.floor(peers.length / 2);
+    const median = peers.length % 2 === 1 ? peers[mid] : (peers[mid - 1] + peers[mid]) / 2;
+    const minHard = Number((median * 0.25).toFixed(2));
+    const maxHard = Number((median * 1.75).toFixed(2));
+    if (priceEtbPerUnit < minHard || priceEtbPerUnit > maxHard) {
+      return {
+        ok: false,
+        hardBlock: true,
+        referencePrice: median,
+        message: `Price looks like a typo (${priceEtbPerUnit.toLocaleString()} ETB vs. current ${median.toLocaleString()} ETB median for ${cryptoAsset}). Enter a price between ${minHard.toLocaleString()} and ${maxHard.toLocaleString()} ETB.`,
+      };
+    }
+    const minSoft = Number((median * 0.6).toFixed(2));
+    const maxSoft = Number((median * 1.4).toFixed(2));
+    if (priceEtbPerUnit < minSoft || priceEtbPerUnit > maxSoft) {
+      return {
+        ok: false,
+        hardBlock: false,
+        referencePrice: median,
+        message: `Heads up: ${priceEtbPerUnit.toLocaleString()} ETB is far from the current ${median.toLocaleString()} ETB median for ${cryptoAsset}. Double-check for a typo, or tick "Confirm unusual price" to post anyway.`,
+      };
+    }
+    return { ok: true };
+  }
+
+  const [floor, ceil] = DEFAULT_PRICE_BOUNDS_ETB[cryptoAsset];
+  if (priceEtbPerUnit < floor || priceEtbPerUnit > ceil) {
+    return {
+      ok: false,
+      hardBlock: true,
+      message: `Price looks like a typo for ${cryptoAsset}. Enter a realistic price between ${floor.toLocaleString()} and ${ceil.toLocaleString()} ETB.`,
+    };
+  }
+  return { ok: true };
+}
+
+async function releaseLockedOrderFundsOnCancel(current: EscrowOrderRecord): Promise<void> {
+  const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  if (current.fundingSource === 'OFFER_LOCKED') {
+    if (current.offerSide === 'BUY_CRYPTO') {
+      // On a BUY_CRYPTO offer order, the SELLER locked their own crypto directly, separate from the buyer's ad quota.
+      await unlockBalanceFromOffer(current.sellerId, current.currency, current.amount);
+      if (isP2P && current.terms?.offerId && findAnyP2POfferById(current.terms.offerId)) {
+        await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+      }
+    } else if (isP2P && current.terms?.offerId && findAnyP2POfferById(current.terms.offerId)) {
+      // On a SELL_CRYPTO offer order, returning to the live offer keeps it locked in the seller's ad.
+      await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+    } else {
+      // Original SELL_CRYPTO offer was deleted — return straight to seller's Available balance.
+      await unlockBalanceFromOffer(current.sellerId, current.currency, current.amount);
+    }
+  } else {
+    const funderId = isP2P ? current.sellerId : current.buyerId;
+    const isAdditiveLegacyEtb =
+      current.currency === 'ETB' &&
+      current.sellerServiceFeeAmount === undefined &&
+      current.netRecipientAmount === current.amount;
+    const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
+    await creditClaimableBalance(funderId, current.currency, refundAmt);
+    if (isP2P && current.terms?.offerId) {
+      await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+    }
+  }
+}
+
+function generateUniqueEscrowId(prefix: string): string {
+  for (let i = 0; i < 20; i += 1) {
+    const candidate = `${prefix}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    if (!findEscrowById(candidate)) return candidate;
+  }
+  return `${prefix}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+}
 
 apiRouter.post(
   '/p2p/offers',
@@ -790,41 +1794,118 @@ apiRouter.post(
     }
     const user = findUserById(req.user!.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
-    if (user.kycTier < 2) {
-      return res.status(403).json({ error: 'KYC Tier 2 verification required to publish P2P liquidity.' });
+    if (user.kycTier < 1) {
+      return res.status(403).json({ error: 'Complete basic account verification (Level 1) before posting offers.' });
+    }
+    const cooldownMs = user.tradeCooldownUntil ? Date.parse(user.tradeCooldownUntil) : 0;
+    if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+      const minsLeft = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60000));
+      return res.status(429).json({
+        error: `Trading is paused for ${minsLeft} more minute(s) due to recent unpaid order cancellations.`,
+      });
+    }
+    if (parsed.data.minEtb < 100) {
+      return res.status(400).json({ error: 'Minimum order amount must be at least 100 ETB.' });
     }
     if (parsed.data.minEtb > parsed.data.maxEtb) {
       return res.status(400).json({ error: 'Minimum ETB limit cannot exceed maximum ETB limit.' });
     }
+    if (parsed.data.side === 'BUY_CRYPTO' && user.kycTier < 2 && parsed.data.maxEtb > 250_000) {
+      return res.status(400).json({
+        error: 'New accounts (Level 1) can post Buy offers up to 250,000 ETB max per trade. Lower Max ETB or request Level 2 verification.',
+      });
+    }
+    const maxActiveOffers = user.kycTier >= 2 ? 15 : 5;
+    const activeOffersCount = listMerchantP2POffers(user.id).filter((o) => o.isActive).length;
+    if (activeOffersCount >= maxActiveOffers) {
+      return res.status(400).json({
+        error: `You already have ${activeOffersCount} active offers (limit: ${maxActiveOffers}). Pause or remove one before posting another.`,
+      });
+    }
+    const priceCheck = checkOfferPriceSanity(parsed.data.cryptoAsset, parsed.data.priceEtbPerUnit);
+    if (!priceCheck.ok && (priceCheck.hardBlock || !parsed.data.confirmExtremePrice)) {
+      return res.status(400).json({
+        error: priceCheck.message,
+        priceWarning: !priceCheck.hardBlock,
+        referencePrice: priceCheck.referencePrice,
+      });
+    }
+    const maxOfferEtb = parsed.data.availableCrypto * parsed.data.priceEtbPerUnit;
+    if (maxOfferEtb + 0.01 < parsed.data.minEtb) {
+      return res.status(400).json({
+        error: 'Total offer value must be at least as large as your Minimum ETB limit so buyers can actually place orders.',
+      });
+    }
 
-    const offer = await createP2POffer({
-      id: 'p2p-offer-' + crypto.randomUUID().slice(0, 6),
-      merchantId: user.id,
-      merchantName: user.fullName,
-      completionRate: user.completedCount > 0 ? 99.5 : 100,
-      completedTrades: user.completedCount,
-      avgReleaseMinutes: 5,
-      side: parsed.data.side,
-      cryptoAsset: parsed.data.cryptoAsset,
-      chain: parsed.data.chain,
-      priceEtbPerUnit: parsed.data.priceEtbPerUnit,
-      minEtb: parsed.data.minEtb,
-      maxEtb: parsed.data.maxEtb,
-      availableCrypto: parsed.data.availableCrypto,
-      paymentMethods: parsed.data.paymentMethods,
-      isActive: true,
-      createdAt: new Date().toISOString(),
-    });
+    // Deposit-and-Lock: Sellers MUST hold real deposited crypto inside the app; it locks immediately while the offer is live.
+    let lockedByOffer = false;
+    if (parsed.data.side === 'SELL_CRYPTO') {
+      const lockRes = await lockBalanceForOffer(
+        user.id,
+        parsed.data.cryptoAsset,
+        parsed.data.availableCrypto
+      );
+      if (!lockRes.ok) {
+        return res.status(400).json({
+          error: `You have ${lockRes.available} ${parsed.data.cryptoAsset} available to sell. Deposit more ${parsed.data.cryptoAsset} first, or lower your offer amount to ${lockRes.available} or less.`,
+          availableBalance: lockRes.available,
+        });
+      }
+      lockedByOffer = true;
+    }
+
+    const userTrades = listEscrowsForUser(user.id).filter(
+      (e) => e.status === 'COMPLETED' || e.status === 'REFUNDED' || e.status === 'CANCELLED'
+    );
+    const completedTradesCount = userTrades.filter((e) => e.status === 'COMPLETED').length;
+    const realCompletionRate =
+      userTrades.length > 0
+        ? Number(((completedTradesCount / userTrades.length) * 100).toFixed(1))
+        : 100;
+
+    let offer;
+    try {
+      offer = await createP2POffer({
+        id: 'p2p-offer-' + crypto.randomUUID().slice(0, 8),
+        merchantId: user.id,
+        merchantName: user.fullName,
+        completionRate: realCompletionRate,
+        completedTrades: Math.max(user.completedCount, completedTradesCount),
+        avgReleaseMinutes: 5,
+        side: parsed.data.side,
+        cryptoAsset: parsed.data.cryptoAsset,
+        chain: parsed.data.chain,
+        priceEtbPerUnit: parsed.data.priceEtbPerUnit,
+        minEtb: parsed.data.minEtb,
+        maxEtb: parsed.data.maxEtb,
+        availableCrypto: parsed.data.availableCrypto,
+        lockedByOffer,
+        lockedCryptoAmount: lockedByOffer ? parsed.data.availableCrypto : undefined,
+        paymentMethods: parsed.data.paymentMethods,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (lockedByOffer) {
+        await unlockBalanceFromOffer(user.id, parsed.data.cryptoAsset, parsed.data.availableCrypto);
+      }
+      throw err;
+    }
 
     recordUserActivity(
       user,
       'OFFER_CREATED',
-      `Posted ${parsed.data.side === 'BUY_CRYPTO' ? 'Buy' : 'Sell'} offer: ${parsed.data.availableCrypto} ${parsed.data.cryptoAsset} at ${parsed.data.priceEtbPerUnit} ETB`,
+      `Posted ${parsed.data.side === 'BUY_CRYPTO' ? 'Buy' : 'Sell'} offer: ${parsed.data.availableCrypto} ${parsed.data.cryptoAsset} at ${parsed.data.priceEtbPerUnit} ETB${lockedByOffer ? ' (funds locked)' : ''}`,
       getRequestIp(req)
     );
     await updateUser(user);
 
-    return res.status(201).json({ offer });
+    return res.status(201).json({
+      offer,
+      claimableBalances: getClaimableBalances(user.id),
+      lockedBalances: getLockedBalances(user.id),
+      balanceBreakdown: getUserBalanceBreakdown(user.id),
+    });
   }
 );
 
@@ -832,6 +1913,7 @@ const UpdateOfferSchema = z.object({
   isActive: z.boolean().optional(),
   priceEtbPerUnit: z.number().finite().positive().optional(),
   availableCrypto: z.number().finite().min(0).optional(),
+  confirmExtremePrice: z.boolean().optional(),
 });
 
 apiRouter.patch(
@@ -844,18 +1926,78 @@ apiRouter.patch(
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid offer update fields.' });
     }
-    const offer = findAnyP2POfferById(req.params.id);
-    if (!offer) return res.status(404).json({ error: 'Offer not found.' });
-    if (offer.merchantId !== req.user!.userId) {
-      return res.status(403).json({ error: 'Only the offer owner can modify this offer.' });
+    try {
+      const updated = await withEscrowLock(`offer:${req.params.id}`, async () => {
+        const offer = findAnyP2POfferById(req.params.id);
+        if (!offer) throw new Error('NOT_FOUND');
+        if (offer.merchantId !== req.user!.userId) throw new Error('FORBIDDEN');
+
+        const nextPrice = parsed.data.priceEtbPerUnit ?? offer.priceEtbPerUnit;
+        const nextAvail = parsed.data.availableCrypto ?? offer.availableCrypto;
+
+        if (parsed.data.priceEtbPerUnit !== undefined) {
+          const priceCheck = checkOfferPriceSanity(offer.cryptoAsset, nextPrice, offer.id);
+          if (!priceCheck.ok && (priceCheck.hardBlock || !parsed.data.confirmExtremePrice)) {
+            throw new Error(`PRICE:${priceCheck.message}`);
+          }
+        }
+
+        if (parsed.data.isActive === true && !offer.isActive) {
+          const owner = findUserById(offer.merchantId);
+          const cooldownMs = owner?.tradeCooldownUntil ? Date.parse(owner.tradeCooldownUntil) : 0;
+          if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+            const minsLeft = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60000));
+            throw new Error(`COOLDOWN:${minsLeft}`);
+          }
+        }
+
+        if (parsed.data.availableCrypto !== undefined && offer.side === 'SELL_CRYPTO' && offer.lockedByOffer) {
+          const delta = Number((nextAvail - offer.availableCrypto).toFixed(8));
+          if (delta > 0) {
+            const lockRes = await lockBalanceForOffer(offer.merchantId, offer.cryptoAsset, delta);
+            if (!lockRes.ok) {
+              const err = new Error(`INSUFFICIENT_LOCK:${lockRes.available}`);
+              throw err;
+            }
+          } else if (delta < 0) {
+            await unlockBalanceFromOffer(offer.merchantId, offer.cryptoAsset, Math.abs(delta));
+          }
+          offer.lockedCryptoAmount = nextAvail;
+        }
+
+        if (parsed.data.isActive !== undefined) offer.isActive = parsed.data.isActive;
+        offer.priceEtbPerUnit = nextPrice;
+        offer.availableCrypto = nextAvail;
+
+        return updateP2POffer(offer);
+      });
+      return res.json({
+        offer: updated,
+        claimableBalances: getClaimableBalances(req.user!.userId),
+        lockedBalances: getLockedBalances(req.user!.userId),
+        balanceBreakdown: getUserBalanceBreakdown(req.user!.userId),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'NOT_FOUND') return res.status(404).json({ error: 'Offer not found.' });
+      if (msg === 'FORBIDDEN') return res.status(403).json({ error: 'Only the offer owner can modify this offer.' });
+      if (msg.startsWith('PRICE:')) {
+        return res.status(400).json({ error: msg.slice('PRICE:'.length) });
+      }
+      if (msg.startsWith('COOLDOWN:')) {
+        const mins = msg.split(':')[1] || '1';
+        return res.status(429).json({
+          error: `Trading is paused for ${mins} more minute(s) due to recent unpaid cancellations.`,
+        });
+      }
+      if (msg.startsWith('INSUFFICIENT_LOCK:')) {
+        const avail = msg.split(':')[1] || '0';
+        return res.status(400).json({
+          error: `Only ${avail} extra available to add to this offer. Deposit more first.`,
+        });
+      }
+      return res.status(500).json({ error: 'Unable to update offer.' });
     }
-
-    if (parsed.data.isActive !== undefined) offer.isActive = parsed.data.isActive;
-    if (parsed.data.priceEtbPerUnit !== undefined) offer.priceEtbPerUnit = parsed.data.priceEtbPerUnit;
-    if (parsed.data.availableCrypto !== undefined) offer.availableCrypto = parsed.data.availableCrypto;
-
-    const updated = await updateP2POffer(offer);
-    return res.json({ offer: updated });
   }
 );
 
@@ -865,19 +2007,40 @@ apiRouter.delete(
   requireActivePlatformAndUser,
   financialRateLimiter,
   async (req: AuthedRequest, res: Response) => {
-    const offer = findAnyP2POfferById(req.params.id);
-    if (!offer) return res.status(404).json({ error: 'Offer not found.' });
-    if (offer.merchantId !== req.user!.userId) {
-      return res.status(403).json({ error: 'Only the offer owner can delete this offer.' });
+    try {
+      const result = await withEscrowLock(`offer:${req.params.id}`, async () => {
+        const offer = findAnyP2POfferById(req.params.id);
+        if (!offer) throw new Error('NOT_FOUND');
+        if (offer.merchantId !== req.user!.userId) throw new Error('FORBIDDEN');
+        let unlockedCrypto = 0;
+        if (offer.side === 'SELL_CRYPTO' && offer.lockedByOffer && offer.availableCrypto > 0) {
+          unlockedCrypto = offer.availableCrypto;
+          await unlockBalanceFromOffer(offer.merchantId, offer.cryptoAsset, unlockedCrypto);
+        }
+        await deleteP2POffer(offer.id);
+        return { id: offer.id, asset: offer.cryptoAsset, unlockedCrypto };
+      });
+      return res.json({
+        deleted: true,
+        id: result.id,
+        unlockedCrypto: result.unlockedCrypto,
+        asset: result.asset,
+        claimableBalances: getClaimableBalances(req.user!.userId),
+        lockedBalances: getLockedBalances(req.user!.userId),
+        balanceBreakdown: getUserBalanceBreakdown(req.user!.userId),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'NOT_FOUND') return res.status(404).json({ error: 'Offer not found.' });
+      if (msg === 'FORBIDDEN') return res.status(403).json({ error: 'Only the offer owner can delete this offer.' });
+      return res.status(500).json({ error: 'Unable to remove offer.' });
     }
-    await deleteP2POffer(offer.id);
-    return res.json({ deleted: true, id: offer.id });
   }
 );
 
 const CreateP2POrderSchema = z.object({
   offerId: z.string().min(3),
-  cryptoAmount: z.number().finite().positive(),
+  cryptoAmount: z.number().finite().positive().max(100_000_000),
   paymentRail: z.enum(PAYMENT_RAILS),
   settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
 });
@@ -898,6 +2061,15 @@ apiRouter.post(
     if (!actor) return res.status(404).json({ error: 'User not found' });
     if (actor.kycTier < 1) {
       return res.status(403).json({ error: 'KYC Tier 1+ verification required for P2P crypto trades.' });
+    }
+
+    const cooldownMs = actor.tradeCooldownUntil ? Date.parse(actor.tradeCooldownUntil) : 0;
+    if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+      const minsLeft = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60000));
+      return res.status(429).json({
+        error: `Your account is on a temporary ${minsLeft}-minute trading pause due to recent unpaid order cancellations.`,
+        tradeCooldownUntil: actor.tradeCooldownUntil,
+      });
     }
 
     const offer = findP2POfferById(parsed.data.offerId);
@@ -926,11 +2098,45 @@ apiRouter.post(
         error: `Order total (${fiatEtb.toLocaleString()} ETB) must fall between ${offer.minEtb.toLocaleString()} and ${offer.maxEtb.toLocaleString()} ETB.`,
       });
     }
+    if (offer.side === 'SELL_CRYPTO' && actor.completedCount === 0 && actor.kycTier < 2 && fiatEtb > 100_000) {
+      return res.status(400).json({
+        error: 'First-time buyers can place up to 100,000 ETB on their first trade. Complete one trade to unlock higher limits.',
+      });
+    }
 
     const sellerId = offer.side === 'SELL_CRYPTO' ? offer.merchantId : actor.id;
     const sellerName = offer.side === 'SELL_CRYPTO' ? offer.merchantName : actor.fullName;
     const buyerId = offer.side === 'SELL_CRYPTO' ? actor.id : offer.merchantId;
     const buyerName = offer.side === 'SELL_CRYPTO' ? actor.fullName : offer.merchantName;
+
+    // Prevent one buyer from griefing multiple sellers with simultaneous unpaid orders
+    if (actor.id === buyerId) {
+      const maxOpenUnpaid = actor.kycTier >= 2 && actor.completedCount >= 3 ? 5 : 2;
+      const openUnpaidCount = listEscrowsForUser(actor.id).filter(
+        (e) =>
+          e.nicheCategory === 'P2P_CRYPTO_EXCHANGE' &&
+          e.buyerId === actor.id &&
+          (e.status === 'CREATED' || e.status === 'FUNDED')
+      ).length;
+      if (openUnpaidCount >= maxOpenUnpaid) {
+        return res.status(429).json({
+          error: `You already have ${openUnpaidCount} open unpaid order(s) (limit: ${maxOpenUnpaid}). Finish or cancel one before starting another.`,
+        });
+      }
+    }
+
+    // Lock the seller's crypto upfront when accepting a BUY_CRYPTO offer too!
+    let lockedSellerCryptoOnAccept = false;
+    if (offer.side === 'BUY_CRYPTO') {
+      const lockRes = await lockBalanceForOffer(actor.id, offer.cryptoAsset, parsed.data.cryptoAmount);
+      if (!lockRes.ok) {
+        return res.status(400).json({
+          error: `You have ${lockRes.available} ${offer.cryptoAsset} available to sell. Deposit more ${offer.cryptoAsset} first before selling into this Buy offer.`,
+          availableBalance: lockRes.available,
+        });
+      }
+      lockedSellerCryptoOnAccept = true;
+    }
 
     const adminCfg = getAdminSettings();
     const resolvedMode: SettlementMode = adminCfg.allowUserModeSelection
@@ -956,7 +2162,7 @@ apiRouter.post(
           ? 'Operator Holding Account -> Verified Recipient Dispatch'
           : 'Direct P2P Counterparty Settlement',
       cryptoSellerServiceCharge: `${(sellerServiceFeeRate * 100).toFixed(2)}% (${sellerServiceFeeAmount} ${offer.cryptoAsset} deducted; ${netRecipientAmount} ${offer.cryptoAsset} net to buyer)`,
-      protection: 'Non-custodial vault lock required before ETB transfer; asymmetric timeout protection.',
+      protection: 'Deposit-locked escrow; 30-minute payment window; Telebirr/bank sender name must match account name.',
     };
 
     const termsHash = computeCanonicalTermsHash({
@@ -970,8 +2176,10 @@ apiRouter.post(
     });
 
     const now = new Date().toISOString();
-    const escrowId = 'ESC-P2P-' + crypto.randomInt(1000, 9999);
+    const escrowId = generateUniqueEscrowId('ESC-P2P');
     const etbPaymentMemo = buildEtbPaymentMemo(escrowId);
+    const isOfferLocked =
+      (offer.side === 'SELL_CRYPTO' && Boolean(offer.lockedByOffer)) || lockedSellerCryptoOnAccept;
 
     const sellerUser = findUserById(sellerId);
     const order: EscrowOrderRecord = {
@@ -1008,9 +2216,12 @@ apiRouter.post(
       operatorHoldingStage:
         resolvedMode === 'OPERATOR_HOLDING' ? 'AWAITING_PAYMENT_TO_OPERATOR' : 'NONE',
       etbPaymentMemo,
-      custodyVerification: offer.side === 'SELL_CRYPTO' ? 'LEDGER_RESERVED' : 'NONE',
-      status: offer.side === 'SELL_CRYPTO' ? 'FUNDED' : 'CREATED',
-      fundingDeadline: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+      fundingSource: isOfferLocked ? 'OFFER_LOCKED' : 'DIRECT_LEDGER',
+      offerSide: offer.side,
+      custodyVerification: 'LEDGER_RESERVED',
+      status: 'FUNDED',
+      // 30-minute payment window keeps seller's locked crypto safe from long freezes
+      fundingDeadline: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
       createdAt: now,
       updatedAt: now,
       auditLogs: [
@@ -1019,13 +2230,15 @@ apiRouter.post(
           escrowId,
           actorId: actor.id,
           actorName: actor.fullName,
-          action: offer.side === 'SELL_CRYPTO' ? 'P2P_OFFER_RESERVED_IN_VAULT' : 'P2P_SELL_ORDER_CREATED',
+          action: offer.side === 'SELL_CRYPTO' ? 'P2P_OFFER_RESERVED_IN_VAULT' : 'P2P_SELLER_CRYPTO_LOCKED',
           ipAddress: req.ip || '127.0.0.1',
           metadata: {
             offerId: offer.id,
+            offerSide: offer.side,
             fiatEtb,
             termsHash,
             settlementMode: resolvedMode,
+            fundingSource: isOfferLocked ? 'OFFER_LOCKED' : 'DIRECT_LEDGER',
             sellerServiceFeeAmount,
             netRecipientAmount,
           },
@@ -1034,15 +2247,35 @@ apiRouter.post(
       ],
     };
 
-    await adjustP2POfferLiquidity(offer.id, -parsed.data.cryptoAmount);
-    recordUserActivity(
-      actor,
-      'P2P_ORDER_CREATED',
-      `Started ${offer.side === 'SELL_CRYPTO' ? 'Buy' : 'Sell'} trade: ${parsed.data.cryptoAmount} ${offer.cryptoAsset} (${fiatEtb.toLocaleString()} ETB)`,
-      getRequestIp(req)
+    const reserved = await reserveP2POfferLiquidity(offer.id, parsed.data.cryptoAmount);
+    if (!reserved.ok) {
+      if (lockedSellerCryptoOnAccept) {
+        await unlockBalanceFromOffer(actor.id, offer.cryptoAsset, parsed.data.cryptoAmount);
+      }
+      return res.status(409).json({ error: 'Requested amount exceeds available merchant liquidity right now.' });
+    }
+    try {
+      await saveEscrow(order);
+      recordUserActivity(
+        actor,
+        'P2P_ORDER_CREATED',
+        `Started ${offer.side === 'SELL_CRYPTO' ? 'Buy' : 'Sell'} trade: ${parsed.data.cryptoAmount} ${offer.cryptoAsset} (${fiatEtb.toLocaleString()} ETB)`,
+        getRequestIp(req)
+      );
+      await updateUser(actor);
+    } catch (err) {
+      await adjustP2POfferLiquidity(offer.id, parsed.data.cryptoAmount);
+      if (lockedSellerCryptoOnAccept) {
+        await unlockBalanceFromOffer(actor.id, offer.cryptoAsset, parsed.data.cryptoAmount);
+      }
+      throw err;
+    }
+
+    const counterpartyId = actor.id === buyerId ? sellerId : buyerId;
+    notifyUserTelegram(
+      counterpartyId,
+      `Ethio-Escrow Alert: New P2P trade ${escrowId}\n${parsed.data.cryptoAmount} ${offer.cryptoAsset} for ${fiatEtb.toLocaleString()} ETB (${parsed.data.paymentRail}).\nCrypto is safely locked in escrow. Payment window: 30 minutes.`
     );
-    await updateUser(actor);
-    await saveEscrow(order);
 
     return res.status(201).json({ escrow: order });
   }
@@ -1052,7 +2285,12 @@ apiRouter.get('/escrows', requireAuth, (req: AuthedRequest, res) => {
   const user = findUserById(req.user!.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
   const escrows = listEscrowsForUser(user.id, user.role === 'ARBITRATOR');
-  return res.json({ escrows, claimableBalances: getClaimableBalances(user.id) });
+  return res.json({
+    escrows,
+    claimableBalances: getClaimableBalances(user.id),
+    lockedBalances: getLockedBalances(user.id),
+    balanceBreakdown: getUserBalanceBreakdown(user.id),
+  });
 });
 
 apiRouter.get('/arbitration/cases', requireAuth, (req: AuthedRequest, res) => {
@@ -1072,7 +2310,7 @@ const CreateEscrowSchema = z.object({
   title: z.string().min(4).max(120),
   terms: z.record(z.string(), z.string().max(500)),
   currency: z.enum(CURRENCIES),
-  amount: z.number().finite().positive(),
+  amount: z.number().finite().positive().max(100_000_000),
   paymentRail: z.enum(PAYMENT_RAILS).default('TELEBIRR'),
   settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
   expiresInHours: z.number().int().min(1).max(2160).default(72),
@@ -1098,6 +2336,18 @@ apiRouter.post(
     }
     if (actor.id === counterparty.id) {
       return res.status(400).json({ error: 'Self-escrow is prohibited.' });
+    }
+    if (
+      areLikelySamePerson(
+        actor,
+        counterparty,
+        getDeviceFingerprintHash(req),
+        getDeviceDnaHashFromRequest(req)
+      )
+    ) {
+      return res.status(403).json({
+        error: 'Trade blocked: Both accounts appear to belong to the same person or device.',
+      });
     }
     if (counterparty.isBanned) {
       return res.status(403).json({ error: 'Cannot create an escrow with a banned account.' });
@@ -1135,7 +2385,7 @@ apiRouter.post(
     });
 
     const now = new Date().toISOString();
-    const escrowId = 'ESC-' + new Date().getFullYear() + '-' + crypto.randomInt(1000, 9999);
+    const escrowId = generateUniqueEscrowId(`ESC-${new Date().getFullYear()}`);
     const canImmediatelyFund =
       parsed.data.fundImmediately &&
       ((parsed.data.nicheCategory !== 'P2P_CRYPTO_EXCHANGE' && actor.id === buyer.id) ||
@@ -1213,6 +2463,7 @@ const TransitionSchema = z.object({
   evidenceNote: z.string().max(500).optional(),
   securityPin: z.string().regex(/^\d{6}$/).optional(),
   sellerConfirmedBankApp: z.boolean().optional(),
+  buyerNameMatchConfirmed: z.boolean().optional(),
 });
 
 apiRouter.post(
@@ -1232,6 +2483,7 @@ apiRouter.post(
     if (!actor) return res.status(404).json({ error: 'User not found' });
 
     try {
+      let strikeNotice: { strikesIn24h: number; cooldownMinutes: number; cooldownUntil?: string; bannedNow: boolean; message: string } | null = null;
       const updated = await withEscrowLock(escrowId, async () => {
         const current = findEscrowById(escrowId);
         if (!current) throw new Error('NOT_FOUND');
@@ -1249,6 +2501,7 @@ apiRouter.post(
           evidenceNote,
           securityPin,
           sellerConfirmedBankApp,
+          buyerNameMatchConfirmed,
         } = parsed.data;
 
         if (action === 'MARK_FUNDED') {
@@ -1267,16 +2520,28 @@ apiRouter.post(
           if (actor.id !== requiredProver) {
             throw new Error(isP2P ? 'ONLY_BUYER_MARKS_FIAT_PAID' : 'ONLY_SELLER_SUBMITS_WORK_PROOF');
           }
-          if (!proofReference || proofReference.trim().length < 3) {
+          if (!proofReference || proofReference.trim().length < 4) {
             throw new Error('PROOF_REF_REQUIRED');
           }
+          if (isP2P) {
+            const urlScan = detectSuspiciousReceiptUrl(proofReference);
+            if (urlScan.suspicious) {
+              throw new Error('UNOFFICIAL_RECEIPT_URL');
+            }
+          }
           const parsedSms = extractReferenceFromEthiopianSms(proofReference);
-          const cleanRef = parsedSms.reference || proofReference.trim();
-          if (isP2P && isProofReferenceUsedElsewhere(cleanRef, current.id)) {
+          const cleanRef = (parsedSms.reference || proofReference).replace(/[\r\n\t\x00-\x1f]/g, ' ').trim();
+          if (cleanRef.length < 4) {
+            throw new Error('PROOF_REF_REQUIRED');
+          }
+          if ((isP2P || current.currency === 'ETB') && isProofReferenceUsedElsewhere(cleanRef, current.id)) {
             throw new Error('DUPLICATE_REFERENCE');
           }
           current.status = 'PROOF_SUBMITTED';
           current.proofReference = cleanRef;
+          if (isP2P && buyerNameMatchConfirmed !== undefined) {
+            current.buyerNameMatchConfirmed = buyerNameMatchConfirmed;
+          }
           current.receiptVerificationUrl = isP2P
             ? buildReceiptVerificationUrl(
                 current.paymentRail,
@@ -1286,6 +2551,12 @@ apiRouter.post(
             : undefined;
           current.proofNotes = proofNotes?.trim();
           current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+          notifyUserTelegram(
+            isP2P ? current.sellerId : current.buyerId,
+            isP2P
+              ? `Ethio-Escrow Alert: Buyer marked ${current.fiatEquivalentEtb?.toLocaleString() || ''} ETB paid on ${current.id} (Ref: ${cleanRef}).\nOpen your own Telebirr/bank app to verify receipt before releasing ${current.amount} ${current.currency}.`
+              : `Ethio-Escrow Alert: Proof submitted on escrow ${current.id} (Ref: ${cleanRef}). Review and release when satisfied.`
+          );
         } else if (action === 'RELEASE') {
           if (current.status !== 'FUNDED' && current.status !== 'PROOF_SUBMITTED') {
             throw new Error('INVALID_STATE');
@@ -1316,8 +2587,7 @@ apiRouter.post(
             throw new Error('HOLDING_CONFIRMATION_REQUIRED');
           }
           if (actor.totpEnabled && actor.totpPinHash) {
-            const [salt, expected] = actor.totpPinHash.split(':');
-            if (!securityPin || !verifyPassword(securityPin, salt, expected)) {
+            if (!verifyUserPin(actor, securityPin)) {
               throw new Error('PIN_REQUIRED');
             }
           }
@@ -1329,7 +2599,14 @@ apiRouter.post(
             current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
             current.operatorDispatchedAt = now;
           }
+          if (current.fundingSource === 'OFFER_LOCKED') {
+            await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
+          }
           await creditClaimableBalance(recipientId, current.currency, payoutAmount);
+          notifyUserTelegram(
+            recipientId,
+            `Ethio-Escrow Alert: ${payoutAmount} ${current.currency} has been released to your Available balance from trade ${current.id}.`
+          );
           if ((current.sellerServiceFeeAmount || 0) > 0) {
             await recordFeeRevenue({
               id: 'rev-' + crypto.randomUUID().slice(0, 8),
@@ -1345,11 +2622,10 @@ apiRouter.post(
             });
           }
         } else if (action === 'CANCEL_OR_TIMEOUT') {
+          const orderAgeMs = Date.now() - Date.parse(current.createdAt);
           if (current.status === 'CREATED') {
             current.status = 'CANCELLED';
-            if (isP2P && current.terms?.offerId) {
-              await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
-            }
+            await releaseLockedOrderFundsOnCancel(current);
           } else if (current.status === 'FUNDED') {
             const funderId = isP2P ? current.sellerId : current.buyerId;
             const counterpartyId = isP2P ? current.buyerId : current.sellerId;
@@ -1360,20 +2636,32 @@ apiRouter.post(
             }
             if (
               current.settlementMode === 'OPERATOR_HOLDING' &&
-              current.operatorHoldingStage === 'HELD_BY_OPERATOR'
+              (current.operatorHoldingStage === 'HELD_BY_OPERATOR' ||
+                current.operatorHoldingStage === 'DISPATCHED_TO_RECIPIENT')
             ) {
               throw new Error('HOLDING_REQUIRES_ADMIN_REFUND');
             }
             current.status = 'REFUNDED';
-            const isAdditiveLegacyEtb =
-              current.currency === 'ETB' &&
-              current.sellerServiceFeeAmount === undefined &&
-              current.netRecipientAmount === current.amount;
-            const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
-            await creditClaimableBalance(funderId, current.currency, refundAmt);
-            if (isP2P && current.terms?.offerId) {
-              await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+            await releaseLockedOrderFundsOnCancel(current);
+
+            // Escalating 3-strike anti-spam rule for unpaid P2P buyer cancels (grace window: 2 minutes)
+            if (isP2P) {
+              const buyerCancelledAfterGrace = actor.id === current.buyerId && orderAgeMs > 2 * 60 * 1000;
+              const sellerCancelledExpiredUnpaid = actor.id === current.sellerId && deadlinePassed;
+              if (buyerCancelledAfterGrace || sellerCancelledExpiredUnpaid) {
+                strikeNotice = await recordBuyerSpamStrike(
+                  current.buyerId,
+                  buyerCancelledAfterGrace
+                    ? `Cancelled unpaid P2P order ${current.id} after ${Math.floor(orderAgeMs / 60000)}m`
+                    : `Let P2P order ${current.id} expire unpaid past 30m window`,
+                  getRequestIp(req)
+                );
+              }
             }
+            notifyUserTelegram(
+              actor.id === current.buyerId ? current.sellerId : current.buyerId,
+              `Ethio-Escrow Alert: Trade ${current.id} (${current.amount} ${current.currency}) was cancelled/expired unpaid. Locked crypto has been safely returned to the seller.`
+            );
           } else if (current.status === 'PROOF_SUBMITTED') {
             if (isP2P) {
               throw new Error('P2P_REQUIRES_ARBITRATION');
@@ -1418,6 +2706,10 @@ apiRouter.post(
             evidenceNote: evidenceNote?.trim() || 'Submitted via Ethio-Escrow Vault.',
             createdAt: now,
           };
+          notifyUserTelegram(
+            actor.id === current.buyerId ? current.sellerId : current.buyerId,
+            `Ethio-Escrow Alert: Dispute opened on trade ${current.id}. Funds are frozen safely while Support reviews both sides.`
+          );
         }
 
         current.updatedAt = now;
@@ -1446,7 +2738,85 @@ apiRouter.post(
         return current;
       });
 
-      return res.json({ escrow: updated, claimableBalances: getClaimableBalances(actor.id) });
+      if (
+        parsed.data.action === 'SUBMIT_PROOF' &&
+        updated.nicheCategory === 'P2P_CRYPTO_EXCHANGE' &&
+        updated.proofReference
+      ) {
+        const expectedEtb = Number((updated.fiatEquivalentEtb || 0).toFixed(2));
+        const receiptVerification = await verifyOfficialReceiptForEscrow({
+          rail: updated.paymentRail,
+          reference: updated.proofReference,
+          rawReceiptUrl: updated.receiptVerificationUrl,
+          expectedAmountEtb: expectedEtb,
+          expectedReceiverAccount:
+            updated.settlementMode === 'OPERATOR_HOLDING'
+              ? updated.operatorHoldingAccountSnapshot?.accountNumber
+              : updated.paymentRail === 'TELEBIRR'
+              ? updated.sellerReceivingRails?.telebirr
+              : updated.sellerReceivingRails?.cbeAccount,
+          expectedReceiverName:
+            updated.settlementMode === 'OPERATOR_HOLDING'
+              ? updated.operatorHoldingAccountSnapshot?.accountName
+              : updated.sellerName,
+          expectedSenderName: updated.buyerName,
+          orderCreatedAtIso: updated.createdAt,
+        });
+        const withReceipt = await withEscrowLock(updated.id, async () => {
+          const cur = findEscrowById(updated.id);
+          if (!cur) return updated;
+          cur.receiptVerification = receiptVerification;
+          cur.updatedAt = new Date().toISOString();
+          cur.auditLogs.unshift({
+            id: crypto.randomUUID(),
+            escrowId: cur.id,
+            actorId: 'system_receipt_verifier',
+            actorName: 'Official Bank Receipt Guard',
+            action:
+              receiptVerification.status === 'VERIFIED'
+                ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+                : receiptVerification.status === 'MISMATCH'
+                ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+                : 'ETB_RECEIPT_PORTAL_CHECKED',
+            ipAddress: req.ip || '127.0.0.1',
+            metadata: {
+              status: receiptVerification.status,
+              source: receiptVerification.source,
+              checks: receiptVerification.checks,
+              mismatchReasons: receiptVerification.mismatchReasons,
+            },
+            createdAt: cur.updatedAt,
+          });
+          await saveEscrow(cur);
+          return cur;
+        });
+        if (receiptVerification.status === 'MISMATCH') {
+          notifyUserTelegram(
+            withReceipt.sellerId,
+            `Ethio-Escrow WARNING on ${withReceipt.id}: Official bank receipt check found a mismatch!\n${receiptVerification.mismatchReasons.join(' ')}\nDo NOT release crypto until checked manually.`
+          );
+        } else if (receiptVerification.status === 'VERIFIED') {
+          notifyUserTelegram(
+            withReceipt.sellerId,
+            `Ethio-Escrow Info on ${withReceipt.id}: Official bank receipt matched online. Still open your own bank app to confirm funds arrived before releasing.`
+          );
+        }
+        return res.json({
+          escrow: withReceipt,
+          claimableBalances: getClaimableBalances(actor.id),
+          lockedBalances: getLockedBalances(actor.id),
+          balanceBreakdown: getUserBalanceBreakdown(actor.id),
+          ...(strikeNotice ? { strikeNotice } : {}),
+        });
+      }
+
+      return res.json({
+        escrow: updated,
+        claimableBalances: getClaimableBalances(actor.id),
+        lockedBalances: getLockedBalances(actor.id),
+        balanceBreakdown: getUserBalanceBreakdown(actor.id),
+        ...(strikeNotice ? { strikeNotice } : {}),
+      });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       const errorMap: Record<string, [number, string]> = {
@@ -1458,6 +2828,7 @@ apiRouter.post(
         ONLY_BUYER_MARKS_FIAT_PAID: [403, 'Only the ETB buyer can submit fiat payment proof.'],
         ONLY_SELLER_SUBMITS_WORK_PROOF: [403, 'Only the seller/provider can submit delivery proof.'],
         PROOF_REF_REQUIRED: [400, 'Provide a payment reference or delivery link/notes.'],
+        UNOFFICIAL_RECEIPT_URL: [400, 'Unofficial or lookalike receipt link blocked. Use only official Telebirr (transactioninfo.ethiotelecom.et) or CBE (apps.cbe.com.et) receipt links.'],
         DUPLICATE_REFERENCE: [409, 'This payment reference has already been used on another escrow.'],
         TERMS_INTEGRITY_MISMATCH: [409, 'Escrow contract terms integrity check failed. Freeze & contact Admin.'],
         HOLDING_CONFIRMATION_REQUIRED: [409, 'Operator Admin must confirm holding in bank before payout release.'],
@@ -1540,6 +2911,11 @@ apiRouter.post(
         actionTaken: 'BLOCKED',
       });
 
+      notifyUserTelegram(
+        actor.id === frozen.buyerId ? frozen.sellerId : frozen.buyerId,
+        `Ethio-Escrow Alert: Scam-freeze triggered on trade ${frozen.id}. Funds are locked while Admin reviews.`
+      );
+
       return res.json({ escrow: frozen });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
@@ -1580,6 +2956,14 @@ apiRouter.post(
         if (current.buyerId === arbitrator.id || current.sellerId === arbitrator.id) {
           throw new Error('CONFLICT_OF_INTEREST');
         }
+        const buyerProfile = findUserById(current.buyerId);
+        const sellerProfile = findUserById(current.sellerId);
+        if (
+          areLikelySamePerson(arbitrator, buyerProfile) ||
+          areLikelySamePerson(arbitrator, sellerProfile)
+        ) {
+          throw new Error('CONFLICT_OF_INTEREST');
+        }
         if (current.status !== 'DISPUTED') throw new Error('INVALID_STATE');
 
         const expectedHash = computeCanonicalTermsHash({
@@ -1598,6 +2982,9 @@ apiRouter.post(
         const buyerShare = Number(((current.amount * parsed.data.buyerBps) / 10000).toFixed(8));
         const sellerShare = Number((current.amount - buyerShare).toFixed(8));
 
+        if (current.fundingSource === 'OFFER_LOCKED') {
+          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
+        }
         if (buyerShare > 0) {
           await creditClaimableBalance(current.buyerId, current.currency, buyerShare);
         }
@@ -1723,9 +3110,17 @@ apiRouter.post(
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found.' });
 
+    const wdCooldownMs = actor.withdrawCooldownUntil ? Date.parse(actor.withdrawCooldownUntil) : 0;
+    if (Number.isFinite(wdCooldownMs) && wdCooldownMs > Date.now()) {
+      const hrsLeft = Math.ceil((wdCooldownMs - Date.now()) / 3600000);
+      return res.status(403).json({
+        error: `Withdrawals are paused for ${hrsLeft} more hour(s) for your safety (${actor.withdrawCooldownReason || 'recent security change'}). You can still view and trade safely.`,
+        withdrawCooldownUntil: actor.withdrawCooldownUntil,
+      });
+    }
+
     if (actor.totpEnabled && actor.totpPinHash) {
-      const [salt, expected] = actor.totpPinHash.split(':');
-      if (!parsed.data.securityPin || !verifyPassword(parsed.data.securityPin, salt, expected)) {
+      if (!verifyUserPin(actor, parsed.data.securityPin)) {
         return res.status(403).json({ error: 'Valid 6-digit security PIN required to withdraw funds.' });
       }
     }
@@ -1763,6 +3158,10 @@ apiRouter.post(
           amount: available,
           feeRate,
         });
+        notifyUserTelegram(
+          actor.id,
+          `Ethio-Escrow Alert: Withdrawal requested for ${withdrawal.amount} ${parsed.data.currency} to ${linked.appName} (${linked.maskedAddress}). If this was not you, contact Admin immediately.`
+        );
         return res.json({
           withdrawal,
           claimableBalances: getClaimableBalances(actor.id),
@@ -1786,6 +3185,10 @@ apiRouter.post(
         getRequestIp(req)
       );
       await updateUser(actor);
+      notifyUserTelegram(
+        actor.id,
+        `Ethio-Escrow Alert: ETB withdrawal requested for ${withdrawal.amount.toLocaleString()} ETB to ${parsed.data.destination.trim()}.`
+      );
       return res.json({
         withdrawal,
         claimableBalances: getClaimableBalances(actor.id),
@@ -1811,6 +3214,8 @@ apiRouter.get('/transfers/overview', requireAuth, (req: AuthedRequest, res: Resp
     transfers: listCryptoTransfers(user.id),
     depositIntents: listDepositIntents(user.id),
     claimableBalances: getClaimableBalances(user.id),
+    lockedBalances: getLockedBalances(user.id),
+    balanceBreakdown: getUserBalanceBreakdown(user.id),
     feePolicy: {
       inAppFeeRate: cfg.cryptoSellerFeeRate,
       externalTransferFeeRate: cfg.externalTransferFeeRate ?? 0.015,
@@ -1855,10 +3260,27 @@ apiRouter.post(
       });
     }
 
+    const mistake = detectWalletPasteMistake(rawScannedOrPasted);
+    if (mistake) {
+      return res.status(400).json({ error: mistake.message });
+    }
+
     const extracted = extractCryptoPayloadFromScanOrPaste(rawScannedOrPasted);
     if (!extracted) {
       return res.status(400).json({
         error: 'Could not extract a valid crypto receiver address from the scanned QR code or pasted payload.',
+      });
+    }
+    if (
+      extracted.detectedNetwork &&
+      extracted.detectedNetwork !== network &&
+      !(
+        CRYPTO_NETWORK_CATALOG.find((n) => n.id === extracted.detectedNetwork)?.isEvm &&
+        CRYPTO_NETWORK_CATALOG.find((n) => n.id === network)?.isEvm
+      )
+    ) {
+      return res.status(400).json({
+        error: `This address looks like ${extracted.detectedNetwork.replace('_', ' ')}, not ${network.replace('_', ' ')}. Choose the matching network to avoid losing funds.`,
       });
     }
     const validation = validateAndNormalizeCryptoAddress(extracted.address, network);
@@ -1877,6 +3299,15 @@ apiRouter.post(
       if (!isEvmNetwork || !parsed.data.signature || !parsed.data.challengeMessage) {
         return res.status(400).json({
           error: 'Web3 wallet cryptographic signature and challenge message are required.',
+        });
+      }
+      const lowerChallenge = parsed.data.challengeMessage.toLowerCase();
+      if (
+        !parsed.data.challengeMessage.includes(actor.id) ||
+        !lowerChallenge.includes(normalizedAddress.toLowerCase())
+      ) {
+        return res.status(400).json({
+          error: 'Signature challenge message does not match your account and wallet address.',
         });
       }
       try {
@@ -1913,6 +3344,11 @@ apiRouter.post(
       });
     }
 
+    const safeMemo = (memoTag?.trim() || extracted.memoTag || '')
+      .replace(/[\r\n\t\x00-\x1f]/g, '')
+      .trim()
+      .slice(0, 120);
+
     const record: LinkedCryptoDestinationRecord = {
       id: 'dst_' + crypto.randomUUID().slice(0, 10),
       userId: actor.id,
@@ -1923,7 +3359,7 @@ apiRouter.post(
       asset,
       address: normalizedAddress,
       maskedAddress: maskCryptoAddress(normalizedAddress),
-      memoTag: memoTag?.trim() || extracted.memoTag || undefined,
+      memoTag: safeMemo || undefined,
       verificationMethod,
       createdAt: new Date().toISOString(),
     };
@@ -1994,9 +3430,17 @@ apiRouter.post(
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found.' });
 
+    const wdCooldownMs = actor.withdrawCooldownUntil ? Date.parse(actor.withdrawCooldownUntil) : 0;
+    if (Number.isFinite(wdCooldownMs) && wdCooldownMs > Date.now()) {
+      const hrsLeft = Math.ceil((wdCooldownMs - Date.now()) / 3600000);
+      return res.status(403).json({
+        error: `Transfers are paused for ${hrsLeft} more hour(s) for your safety (${actor.withdrawCooldownReason || 'recent security change'}).`,
+        withdrawCooldownUntil: actor.withdrawCooldownUntil,
+      });
+    }
+
     if (actor.totpEnabled && actor.totpPinHash) {
-      const [salt, expected] = actor.totpPinHash.split(':');
-      if (!parsed.data.securityPin || !verifyPassword(parsed.data.securityPin, salt, expected)) {
+      if (!verifyUserPin(actor, parsed.data.securityPin)) {
         return res.status(403).json({ error: 'Valid 6-digit security PIN required to authorize transfer.' });
       }
     }
@@ -2082,6 +3526,10 @@ apiRouter.post(
         getRequestIp(req)
       );
       await updateUser(actor);
+      notifyUserTelegram(
+        actor.id,
+        `Ethio-Escrow Alert: External transfer of ${extData.amount} ${extData.currency} to ${dest.appName} (${dest.maskedAddress}) was submitted.`
+      );
 
       return res.status(201).json({
         transfer,
@@ -2301,6 +3749,10 @@ apiRouter.post(
         const isArbOnDispute = actor.role === 'ARBITRATOR' && current.status === 'DISPUTED';
         if (!isParty && !isArbOnDispute) throw new Error('FORBIDDEN');
 
+        if ((current.messages || []).length >= 500) {
+          throw new Error('MESSAGE_LIMIT');
+        }
+        const scamWarning = detectScamChatWarning(parsed.data.body) || undefined;
         const msg = {
           id: 'msg-' + crypto.randomUUID().slice(0, 8),
           escrowId: current.id,
@@ -2308,6 +3760,7 @@ apiRouter.post(
           senderName: actor.fullName,
           senderRole: actor.role,
           body: parsed.data.body.trim(),
+          scamWarning,
           createdAt: new Date().toISOString(),
         };
         current.messages = [...(current.messages || []), msg];
@@ -2321,6 +3774,7 @@ apiRouter.post(
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
       if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Not authorized to message in this escrow.' });
+      if (code === 'MESSAGE_LIMIT') return res.status(429).json({ error: 'Message limit reached for this trade. Contact Support if needed.' });
       return res.status(500).json({ error: 'Unable to send message.' });
     }
   }
@@ -2414,6 +3868,10 @@ apiRouter.post(
         }
 
         const targetUserId = actor.id === current.buyerId ? current.sellerId : current.buyerId;
+        const targetUser = findUserById(targetUserId);
+        if (areLikelySamePerson(actor, targetUser)) {
+          throw new Error('SELF_RATING_BLOCKED');
+        }
         const now = new Date().toISOString();
         current.ratings = [
           ...(current.ratings || []),
@@ -2437,6 +3895,7 @@ apiRouter.post(
       if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Not a party to this escrow.' });
       if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Ratings are enabled only after COMPLETED.' });
       if (code === 'ALREADY_RATED') return res.status(409).json({ error: 'You have already rated this trade.' });
+      if (code === 'SELF_RATING_BLOCKED') return res.status(403).json({ error: 'Ratings between linked accounts are blocked to keep reviews fair.' });
       return res.status(500).json({ error: 'Unable to submit rating.' });
     }
   }
@@ -2465,23 +3924,61 @@ apiRouter.post(
     }
     const user = findUserById(req.user!.userId);
     if (!user) return res.status(404).json({ error: 'User not found.' });
+    if (user.isBanned) return res.status(403).json({ error: 'Account is suspended.' });
 
-    const checksummed = getAddress(parsed.data.walletAddress);
+    const evmCheck = validateAndNormalizeCryptoAddress(parsed.data.walletAddress, 'ETHEREUM');
+    if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+      return res.status(400).json({ error: evmCheck.reason || 'Invalid wallet address.' });
+    }
+    const checksummed = evmCheck.normalizedAddress;
     if (!parsed.data.message.includes(user.id) || !parsed.data.message.toLowerCase().includes(checksummed.toLowerCase())) {
       return res.status(400).json({ error: 'Wallet challenge message does not match your account.' });
+    }
+    const tsMatch = parsed.data.message.match(/Timestamp:\s*([^\n\r]+)/);
+    if (tsMatch) {
+      const parsedTs = Date.parse(tsMatch[1].trim());
+      if (!Number.isFinite(parsedTs) || Date.now() - parsedTs > 15 * 60 * 1000 || parsedTs - Date.now() > 5 * 60 * 1000) {
+        return res.status(400).json({ error: 'Wallet verification challenge expired. Please try again.' });
+      }
     }
 
     try {
       const valid = await verifyMessage({
-        address: checksummed,
+        address: checksummed as `0x${string}`,
         message: parsed.data.message,
         signature: parsed.data.signature as `0x${string}`,
       });
       if (!valid) {
         return res.status(401).json({ error: 'Wallet cryptographic signature check failed.' });
       }
+      const conflict = checkOnePersonConflict({
+        users: listAllUsers(),
+        excludeUserId: user.id,
+        walletAddress: checksummed,
+      });
+      const crossOwner = findGlobalAddressOwner(checksummed, 'ETHEREUM');
+      if (conflict || (crossOwner && crossOwner.ownerUserId !== user.id)) {
+        await recordSecurityEvent({
+          severity: 'HIGH',
+          type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+          ipAddress: getRequestIp(req),
+          userId: user.id,
+          deviceFingerprintHash: getDeviceFingerprintHash(req),
+          path: req.originalUrl,
+          details: `Blocked attempt by ${user.fullName} to verify a wallet already linked to another account.`,
+          actionTaken: 'BLOCKED',
+        });
+        return res.status(409).json({
+          error:
+            conflict?.message ||
+            'This crypto wallet address is already linked to another Ethio-Escrow account. One person may only have one account.',
+          reasonCode: 'DUPLICATE_WALLET',
+          onePersonLock: true,
+        });
+      }
       user.walletAddress = checksummed;
       user.walletVerified = true;
+      recordUserActivity(user, 'WALLET_VERIFIED_BROWSER', `Verified wallet ${checksummed.slice(0, 6)}...${checksummed.slice(-4)}`, getRequestIp(req));
       await updateUser(user);
       return res.json({ user: sanitizeUser(user, true) });
     } catch {
@@ -2489,6 +3986,145 @@ apiRouter.post(
     }
   }
 );
+
+// --- Browser Wallet-Connect Bridge (fixes MetaMask ERR_CONNECTION_REFUSED in APK) ---
+apiRouter.post('/auth/wallet-link/start', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  if (user.isBanned) return res.status(403).json({ error: 'Account is suspended.' });
+
+  const { ticket, expiresInSeconds } = createWalletLinkTicket(user.id);
+  const { origin, isPublicHttps } = resolvePublicServerOrigin(req);
+  const connectUrl = origin ? `${origin}/connect-wallet?ticket=${encodeURIComponent(ticket)}` : '';
+
+  return res.json({
+    ticket,
+    connectUrl,
+    isPublicHttps,
+    expiresInSeconds,
+    deepLinks: connectUrl ? buildWalletDeepLinks(connectUrl) : null,
+  });
+});
+
+apiRouter.post('/auth/wallet-link/challenge', authRateLimiter, (req: Request, res: Response) => {
+  const schema = z.object({
+    ticket: z.string().min(20).max(500),
+    walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid wallet connection link or address.' });
+  }
+  const payload = verifyWalletLinkTicket(parsed.data.ticket);
+  if (!payload || isWalletTicketUsed(payload.nonce)) {
+    return res.status(401).json({
+      error: 'This wallet link expired or was already used. Return to the app to get a fresh link.',
+    });
+  }
+  const evmCheck = validateAndNormalizeCryptoAddress(parsed.data.walletAddress, 'ETHEREUM');
+  if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+    return res.status(400).json({ error: evmCheck.reason || 'Invalid wallet address.' });
+  }
+  const checksummed = evmCheck.normalizedAddress;
+  const message = buildWalletLinkMessage({
+    userId: payload.userId,
+    walletAddress: checksummed,
+    nonce: payload.nonce,
+  });
+  return res.json({ message, walletAddress: checksummed });
+});
+
+apiRouter.post('/auth/wallet-link/complete', authRateLimiter, async (req: Request, res: Response) => {
+  const schema = z.object({
+    ticket: z.string().min(20).max(500),
+    walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+    signature: z.string().regex(/^0x[a-fA-F0-9]+$/),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid wallet verification payload.' });
+  }
+  const payload = verifyWalletLinkTicket(parsed.data.ticket);
+  if (!payload || isWalletTicketUsed(payload.nonce)) {
+    return res.status(401).json({
+      error: 'This wallet link expired or was already used. Return to the app to get a fresh link.',
+    });
+  }
+
+  await syncStateFromRemoteIfStale(true);
+  const user = findUserById(payload.userId);
+  if (!user) return res.status(404).json({ error: 'Account not found.' });
+  if (user.isBanned) return res.status(403).json({ error: 'Account is suspended.' });
+
+  const evmCheck = validateAndNormalizeCryptoAddress(parsed.data.walletAddress, 'ETHEREUM');
+  if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+    return res.status(400).json({ error: evmCheck.reason || 'Invalid wallet address.' });
+  }
+  const checksummed = evmCheck.normalizedAddress;
+  const message = buildWalletLinkMessage({
+    userId: payload.userId,
+    walletAddress: checksummed,
+    nonce: payload.nonce,
+  });
+
+  try {
+    const valid = await verifyMessage({
+      address: checksummed as `0x${string}`,
+      message,
+      signature: parsed.data.signature as `0x${string}`,
+    });
+    if (!valid) {
+      return res.status(401).json({ error: 'Wallet signature check failed. Please try signing again.' });
+    }
+  } catch {
+    return res.status(400).json({ error: 'Malformed wallet signature.' });
+  }
+
+  const conflict = checkOnePersonConflict({
+    users: listAllUsers(),
+    excludeUserId: user.id,
+    walletAddress: checksummed,
+  });
+  const crossOwner = findGlobalAddressOwner(checksummed, 'ETHEREUM');
+  if (conflict || (crossOwner && crossOwner.ownerUserId !== user.id)) {
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+      ipAddress: getRequestIp(req),
+      userId: user.id,
+      deviceFingerprintHash: getDeviceFingerprintHash(req),
+      path: req.originalUrl,
+      details: `Blocked browser wallet-link attempt by ${user.fullName} on an address already owned by another account.`,
+      actionTaken: 'BLOCKED',
+    });
+    return res.status(409).json({
+      error:
+        conflict?.message ||
+        'This crypto wallet address is already linked to another Ethio-Escrow account. One person may only have one account.',
+      reasonCode: 'DUPLICATE_WALLET',
+      onePersonLock: true,
+    });
+  }
+
+  user.walletAddress = checksummed;
+  user.walletVerified = true;
+  recordUserActivity(user, 'WALLET_VERIFIED_BROWSER', `Verified wallet ${checksummed.slice(0, 6)}...${checksummed.slice(-4)} via browser`, getRequestIp(req));
+  await updateUser(user);
+  markWalletTicketUsed(payload.nonce, payload.exp);
+
+  return res.json({ verified: true, walletAddress: checksummed });
+});
+
+apiRouter.get('/auth/wallet-link/status', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  return res.json({
+    walletVerified: Boolean(user.walletVerified),
+    walletAddress: user.walletAddress,
+    user: sanitizeUser(user, true),
+  });
+});
 
 const SubmitSmsReceiptSchema = z.object({
   smsOrReference: z.string().min(6).max(1200),
@@ -2509,6 +4145,15 @@ apiRouter.post(
 
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    const urlScan = detectSuspiciousReceiptUrl(parsed.data.smsOrReference);
+    if (urlScan.suspicious) {
+      return res.status(400).json({
+        error:
+          urlScan.reason ||
+          'Unofficial or lookalike receipt link blocked. Use only official Telebirr or CBE links.',
+      });
+    }
 
     const extracted = extractReferenceFromEthiopianSms(parsed.data.smsOrReference);
     if (!extracted.reference) {
@@ -2537,11 +4182,13 @@ apiRouter.post(
         }
 
         const railUsed = extracted.detectedRail || current.paymentRail;
-        const verificationUrl = buildReceiptVerificationUrl(
-          railUsed,
-          extracted.reference!,
-          current.sellerReceivingRails?.cbeAccount
-        );
+        const verificationUrl =
+          urlScan.officialUrl ||
+          buildReceiptVerificationUrl(
+            railUsed,
+            extracted.reference!,
+            current.sellerReceivingRails?.cbeAccount
+          );
         const now = new Date().toISOString();
 
         if (isP2P) {
@@ -2551,7 +4198,7 @@ apiRouter.post(
           current.receiptVerificationUrl = verificationUrl;
           current.proofNotes =
             parsed.data.notes?.trim() ||
-            `Direct ${railUsed} receipt attached (${extracted.amountEtb ? `${extracted.amountEtb.toLocaleString()} ETB` : 'reference verified'}).`;
+            `Direct ${railUsed} receipt attached (${extracted.amountEtb ? `${extracted.amountEtb.toLocaleString()} ETB` : 'awaiting bank-portal check'}).`;
           current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
         } else {
           if (current.currency !== 'ETB' || current.status !== 'CREATED') {
@@ -2576,6 +4223,7 @@ apiRouter.post(
             reference: extracted.reference,
             detectedAmountEtb: extracted.amountEtb,
             verificationUrl,
+            fromOfficialQrOrUrl: Boolean(urlScan.officialUrl),
           },
           createdAt: now,
         });
@@ -2583,7 +4231,79 @@ apiRouter.post(
         return current;
       });
 
-      return res.json({ escrow: updated });
+      const isP2POrder = updated.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+      const expectedEtbTotal = isP2POrder
+        ? Number((updated.fiatEquivalentEtb || 0).toFixed(2))
+        : Number((updated.amount + updated.feeAmount).toFixed(2));
+      const railForCheck = extracted.detectedRail || updated.paymentRail;
+      const receiptVerification = await verifyOfficialReceiptForEscrow({
+        rail: railForCheck,
+        reference: extracted.reference!,
+        rawReceiptUrl: updated.receiptVerificationUrl,
+        expectedAmountEtb: expectedEtbTotal,
+        expectedReceiverAccount:
+          updated.settlementMode === 'OPERATOR_HOLDING'
+            ? updated.operatorHoldingAccountSnapshot?.accountNumber
+            : railForCheck === 'TELEBIRR'
+            ? updated.sellerReceivingRails?.telebirr
+            : updated.sellerReceivingRails?.cbeAccount,
+        expectedReceiverName:
+          updated.settlementMode === 'OPERATOR_HOLDING'
+            ? updated.operatorHoldingAccountSnapshot?.accountName
+            : updated.sellerName,
+        expectedSenderName: updated.buyerName,
+        orderCreatedAtIso: updated.createdAt,
+      });
+
+      const finalEscrow = await withEscrowLock(updated.id, async () => {
+        const cur = findEscrowById(updated.id);
+        if (!cur) return updated;
+        cur.receiptVerification = receiptVerification;
+        cur.updatedAt = new Date().toISOString();
+        cur.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: cur.id,
+          actorId: 'system_receipt_verifier',
+          actorName: 'Official Bank Receipt Guard',
+          action:
+            receiptVerification.status === 'VERIFIED'
+              ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+              : receiptVerification.status === 'MISMATCH'
+              ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+              : 'ETB_RECEIPT_PORTAL_CHECKED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            status: receiptVerification.status,
+            source: receiptVerification.source,
+            checks: receiptVerification.checks,
+            mismatchReasons: receiptVerification.mismatchReasons,
+          },
+          createdAt: cur.updatedAt,
+        });
+        await saveEscrow(cur);
+        return cur;
+      });
+
+      if (isP2POrder) {
+        if (receiptVerification.status === 'MISMATCH') {
+          notifyUserTelegram(
+            finalEscrow.sellerId,
+            `Ethio-Escrow WARNING on ${finalEscrow.id}: Buyer submitted receipt ${extracted.reference}, but the official bank check found a mismatch!\n${receiptVerification.mismatchReasons.join(' ')}\nDo NOT release crypto until checked manually.`
+          );
+        } else if (receiptVerification.status === 'VERIFIED') {
+          notifyUserTelegram(
+            finalEscrow.sellerId,
+            `Ethio-Escrow Alert on ${finalEscrow.id}: Buyer receipt ${extracted.reference} was verified directly on the official bank portal. Still open your own bank app to confirm funds arrived before releasing.`
+          );
+        } else {
+          notifyUserTelegram(
+            finalEscrow.sellerId,
+            `Ethio-Escrow Alert on ${finalEscrow.id}: Buyer attached payment reference ${extracted.reference}. Official portal check needs manual confirmation — open your own bank app before releasing.`
+          );
+        }
+      }
+
+      return res.json({ escrow: finalEscrow, receiptVerification });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
@@ -2599,6 +4319,85 @@ apiRouter.post(
       }
       return res.status(500).json({ error: 'Unable to attach ETB receipt.' });
     }
+  }
+);
+
+apiRouter.post(
+  '/escrows/:id/verify-receipt',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+    const escrow = findEscrowById(req.params.id);
+    if (!escrow) return res.status(404).json({ error: 'Escrow not found.' });
+    if (escrow.buyerId !== actor.id && escrow.sellerId !== actor.id && actor.role !== 'ARBITRATOR') {
+      return res.status(403).json({ error: 'Only parties to this escrow can re-verify its receipt.' });
+    }
+    if (!escrow.proofReference) {
+      return res.status(400).json({ error: 'No payment reference has been submitted yet for this escrow.' });
+    }
+    const isP2POrder = escrow.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+    const expectedEtbTotal = isP2POrder
+      ? Number((escrow.fiatEquivalentEtb || 0).toFixed(2))
+      : Number((escrow.amount + escrow.feeAmount).toFixed(2));
+    const urlToCheck =
+      escrow.receiptVerificationUrl ||
+      buildReceiptVerificationUrl(
+        escrow.paymentRail,
+        escrow.proofReference,
+        escrow.sellerReceivingRails?.cbeAccount
+      );
+    const receiptVerification = await verifyOfficialReceiptForEscrow({
+      rail: escrow.paymentRail,
+      reference: escrow.proofReference,
+      rawReceiptUrl: urlToCheck,
+      expectedAmountEtb: expectedEtbTotal,
+      expectedReceiverAccount:
+        escrow.settlementMode === 'OPERATOR_HOLDING'
+          ? escrow.operatorHoldingAccountSnapshot?.accountNumber
+          : escrow.paymentRail === 'TELEBIRR'
+          ? escrow.sellerReceivingRails?.telebirr
+          : escrow.sellerReceivingRails?.cbeAccount,
+      expectedReceiverName:
+        escrow.settlementMode === 'OPERATOR_HOLDING'
+          ? escrow.operatorHoldingAccountSnapshot?.accountName
+          : escrow.sellerName,
+      expectedSenderName: escrow.buyerName,
+      orderCreatedAtIso: escrow.createdAt,
+    });
+    const updated = await withEscrowLock(escrow.id, async () => {
+      const cur = findEscrowById(escrow.id);
+      if (!cur) return escrow;
+      cur.receiptVerificationUrl = urlToCheck;
+      cur.receiptVerification = receiptVerification;
+      cur.updatedAt = new Date().toISOString();
+      cur.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        escrowId: cur.id,
+        actorId: actor.id,
+        actorName: actor.fullName,
+        action:
+          receiptVerification.status === 'VERIFIED'
+            ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+            : receiptVerification.status === 'MISMATCH'
+            ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+            : 'ETB_RECEIPT_PORTAL_CHECKED',
+        ipAddress: req.ip || '127.0.0.1',
+        metadata: {
+          status: receiptVerification.status,
+          source: receiptVerification.source,
+          checks: receiptVerification.checks,
+          mismatchReasons: receiptVerification.mismatchReasons,
+          manualRecheck: true,
+        },
+        createdAt: cur.updatedAt,
+      });
+      await saveEscrow(cur);
+      return cur;
+    });
+    return res.json({ escrow: updated, receiptVerification });
   }
 );
 
@@ -2638,6 +4437,52 @@ async function processIncomingEtbSms(input: {
 
   const extracted = extractReferenceFromEthiopianSms(input.smsText);
   const now = new Date().toISOString();
+
+  // Reject spoofed/unofficial SMS sender IDs on live Android SMS Bridge webhooks
+  const senderTrusted = isTrustedEthiopianBankSmsSender(input.sender);
+  if (input.source === 'ANDROID_WEBHOOK' && !senderTrusted) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: escrow?.id || input.escrowId || 'UNMATCHED',
+      etbPaymentMemo: escrow?.etbPaymentMemo,
+      sender: input.sender,
+      detectedRail: extracted.detectedRail || escrow?.paymentRail,
+      reference: extracted.reference || undefined,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: 'Untrusted SMS sender ID — only official Ethiopian bank shortcodes (e.g. 127, CBE, MPESA) are accepted.',
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Untrusted SMS sender ID. Forwarded SMS must come from an official Ethiopian bank shortcode.',
+    };
+  }
+
+  // Block phishing / unofficial URLs embedded in forwarded SMS text
+  const smsUrlScan = detectSuspiciousReceiptUrl(input.smsText);
+  if (smsUrlScan.suspicious) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: escrow?.id || input.escrowId || 'UNMATCHED',
+      etbPaymentMemo: escrow?.etbPaymentMemo,
+      sender: input.sender,
+      detectedRail: extracted.detectedRail || escrow?.paymentRail,
+      reference: extracted.reference || undefined,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: smsUrlScan.reason || 'Unofficial or lookalike receipt link blocked in SMS.',
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 400,
+      error: smsUrlScan.reason || 'Unofficial or lookalike receipt link blocked in SMS.',
+    };
+  }
 
   if (!escrow) {
     await recordSmsBridgeEvent({
@@ -2758,9 +4603,11 @@ async function processIncomingEtbSms(input: {
       }
 
       current.smsVerified = true;
+      current.smsSender = input.sender;
+      current.smsSenderVerified = senderTrusted;
       current.proofReference = extracted.reference!;
-      current.receiptVerificationUrl = verificationUrl;
-      current.proofNotes = `Auto-verified via ${input.source === 'SIMULATOR' ? 'SMS Bridge Simulator' : 'Android SMS Bridge'}${input.sender ? ` [${input.sender}]` : ''} (${extracted.amountEtb!.toLocaleString()} ETB)`;
+      current.receiptVerificationUrl = smsUrlScan.officialUrl || verificationUrl;
+      current.proofNotes = `Auto-verified via ${input.source === 'SIMULATOR' ? 'SMS Bridge Simulator' : 'Android SMS Bridge'}${input.sender ? ` [${input.sender}${senderTrusted ? ' · official shortcode' : ''}]` : ''} (${extracted.amountEtb!.toLocaleString()} ETB). Seller must still confirm funds in bank app before releasing.`;
       current.updatedAt = now;
       current.auditLogs.unshift({
         id: crypto.randomUUID(),
@@ -2774,8 +4621,9 @@ async function processIncomingEtbSms(input: {
           reference: extracted.reference,
           amountEtb: extracted.amountEtb,
           sender: input.sender,
+          senderTrusted,
           memo: current.etbPaymentMemo,
-          verificationUrl,
+          verificationUrl: current.receiptVerificationUrl,
         },
         createdAt: now,
       });
@@ -2789,18 +4637,45 @@ async function processIncomingEtbSms(input: {
         detectedRail: railUsed,
         reference: extracted.reference!,
         amountEtb: extracted.amountEtb!,
-        verificationUrl,
+        verificationUrl: current.receiptVerificationUrl,
         status: 'VERIFIED',
-        reason: `Auto-verified ${extracted.amountEtb!.toLocaleString()} ETB via ${railUsed}`,
+        reason: `Verified shortcode SMS ${extracted.amountEtb!.toLocaleString()} ETB via ${railUsed}`,
         source: input.source,
         createdAt: now,
       });
       return current;
     });
 
+    const portalVerification = await verifyOfficialReceiptForEscrow({
+      rail: extracted.detectedRail || updated.paymentRail,
+      reference: extracted.reference!,
+      rawReceiptUrl: updated.receiptVerificationUrl,
+      expectedAmountEtb: expectedEtb,
+      expectedReceiverAccount:
+        updated.settlementMode === 'OPERATOR_HOLDING'
+          ? updated.operatorHoldingAccountSnapshot?.accountNumber
+          : updated.paymentRail === 'TELEBIRR'
+          ? updated.sellerReceivingRails?.telebirr
+          : updated.sellerReceivingRails?.cbeAccount,
+      expectedReceiverName:
+        updated.settlementMode === 'OPERATOR_HOLDING'
+          ? updated.operatorHoldingAccountSnapshot?.accountName
+          : updated.sellerName,
+      expectedSenderName: updated.buyerName,
+      orderCreatedAtIso: updated.createdAt,
+    });
+    const finalSmsEscrow = await withEscrowLock(updated.id, async () => {
+      const cur = findEscrowById(updated.id);
+      if (!cur) return updated;
+      cur.receiptVerification = portalVerification;
+      cur.updatedAt = new Date().toISOString();
+      await saveEscrow(cur);
+      return cur;
+    });
+
     return {
       ok: true,
-      escrow: updated,
+      escrow: finalSmsEscrow,
       reference: extracted.reference!,
       amountEtb: extracted.amountEtb!,
     };
@@ -2904,6 +4779,11 @@ apiRouter.post(
   requireAuth,
   financialRateLimiter,
   async (req: AuthedRequest, res: Response) => {
+    if (!getAdminSettings().allowSandboxDemo) {
+      return res.status(403).json({
+        error: 'Simulated SMS testing is turned off in live mode to protect real trades.',
+      });
+    }
     const user = findUserById(req.user!.userId);
     if (!user) return res.status(404).json({ error: 'User not found.' });
 
@@ -4117,7 +5997,8 @@ apiRouter.post('/admin/logout', requireAdmin, async (req: AuthedAdminRequest, re
   return res.json({ locked: true });
 });
 
-apiRouter.get('/admin/dashboard', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/dashboard', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const raw = getAdminSettings();
   return res.json({
     settings: sanitizeAdminSettings(raw),
@@ -4132,11 +6013,23 @@ apiRouter.get('/admin/dashboard', requireAdmin, (_req: AuthedAdminRequest, res: 
     cryptoTransfers: listAllCryptoTransfersForAdmin(),
     smsEvents: listSmsBridgeEventsForAdmin(),
     adminSessions: listActiveAdminSessions(),
+    liveActivity: listGlobalActivityForAdmin(120),
     dbDiagnostics: getAdminDatabaseDiagnostics(),
   });
 });
 
-apiRouter.get('/admin/database/stats', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/activity', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 10), 300) : 150;
+  return res.json({
+    activity: listGlobalActivityForAdmin(limit),
+    syncedAt: new Date().toISOString(),
+  });
+});
+
+apiRouter.get('/admin/database/stats', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   return res.json(getAdminDatabaseDiagnostics());
 });
 
@@ -4146,6 +6039,7 @@ const AdminDbExportQuerySchema = z.object({
 });
 
 apiRouter.get('/admin/database/export', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const parsed = AdminDbExportQuerySchema.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid export dataset or format.' });
@@ -4165,7 +6059,8 @@ apiRouter.get('/admin/database/export', requireAdmin, async (req: AuthedAdminReq
   return res.send(out.body);
 });
 
-apiRouter.get('/admin/security', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/security', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const raw = getAdminSettings();
   return res.json({
     passkeys: sanitizePasskeysForClient(raw),
@@ -4699,12 +6594,91 @@ apiRouter.patch('/admin/users/:id/support', requireAdmin, async (req: AuthedAdmi
   return res.json({ user: updatedEntry });
 });
 
-apiRouter.get('/admin/users/:id/details', requireAdmin, (req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/users/:id/details', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const dossier = getUserFullDossierForAdmin(req.params.id);
   if (!dossier) {
     return res.status(404).json({ error: 'User not found.' });
   }
   return res.json(dossier);
+});
+
+apiRouter.get('/admin/users', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
+  return res.json({ users: listAllUsersForAdmin() });
+});
+
+const AdminResetDeviceLockSchema = z.object({
+  reason: z.string().max(300).optional(),
+});
+
+apiRouter.post('/admin/users/:id/reset-device-lock', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminResetDeviceLockSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid device lock reset payload.' });
+  }
+
+  await syncStateFromRemoteIfStale(true);
+  const target = findUserById(req.params.id);
+  if (!target) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+
+  const wasDeviceLocked = Boolean(target.registeredDeviceHash);
+  const wasDeviceDnaLocked = Boolean(target.deviceDnaHash);
+  const clearedFields: Array<'registeredDeviceHash' | 'deviceDnaHash'> = [];
+  if (wasDeviceLocked) clearedFields.push('registeredDeviceHash');
+  if (wasDeviceDnaLocked) clearedFields.push('deviceDnaHash');
+
+  const previousDevicePrefix = target.registeredDeviceHash
+    ? target.registeredDeviceHash.slice(0, 12)
+    : undefined;
+  const previousDnaPrefix = target.deviceDnaHash
+    ? target.deviceDnaHash.slice(0, 12)
+    : undefined;
+
+  delete target.registeredDeviceHash;
+  delete target.deviceDnaHash;
+  target.tokenVersion = (target.tokenVersion || 1) + 1;
+  target.deviceResetCount = (target.deviceResetCount || 0) + 1;
+
+  const reason = parsed.data.reason?.trim();
+  const detailParts = [
+    clearedFields.length > 0
+      ? `cleared ${clearedFields.join(', ')}`
+      : 'no active device bindings were set (sessions still rotated)',
+  ];
+  if (previousDevicePrefix) detailParts.push(`prevDevice=${previousDevicePrefix}...`);
+  if (previousDnaPrefix) detailParts.push(`prevDna=${previousDnaPrefix}...`);
+  if (reason) detailParts.push(`reason=${reason}`);
+
+  recordUserActivity(
+    target,
+    'ADMIN_DEVICE_RESET',
+    `Admin explicitly reset device lock: ${detailParts.join('; ')}`,
+    getRequestIp(req)
+  );
+
+  await updateUser(target);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_DEVICE_LOCK_RESET',
+    ipAddress: getRequestIp(req),
+    userId: target.id,
+    path: req.originalUrl,
+    details: `Admin explicitly reset device lock for ${target.fullName} (${target.id}): ${detailParts.join('; ')}`,
+    actionTaken: 'LOGGED',
+  });
+
+  const updatedEntry = listAllUsersForAdmin().find((u) => u.id === target.id);
+  return res.json({
+    reset: true,
+    userId: target.id,
+    wasDeviceLocked,
+    wasDeviceDnaLocked,
+    clearedFields,
+    user: updatedEntry,
+  });
 });
 
 const AdminUserControlSchema = z.object({
@@ -4714,6 +6688,7 @@ const AdminUserControlSchema = z.object({
   frozenReason: z.string().max(300).optional(),
   revokeSessions: z.boolean().optional(),
   resetDeviceLock: z.boolean().optional(),
+  clearStrikesAndCooldown: z.boolean().optional(),
   supportNotes: z.string().max(500).optional(),
 });
 
@@ -4722,12 +6697,16 @@ apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdmi
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid user governance payload.' });
   }
+  await syncStateFromRemoteIfStale(true);
   const target = findUserById(req.params.id);
   if (!target) {
     return res.status(404).json({ error: 'User not found.' });
   }
 
   const actions: string[] = [];
+  const clearedFields: Array<'registeredDeviceHash' | 'deviceDnaHash'> = [];
+  const wasDeviceLocked = Boolean(target.registeredDeviceHash);
+  const wasDeviceDnaLocked = Boolean(target.deviceDnaHash);
   if (parsed.data.role !== undefined) {
     target.role = parsed.data.role;
     actions.push(`role=${target.role}`);
@@ -4748,11 +6727,25 @@ apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdmi
     actions.push('signed out all devices');
   }
   if (parsed.data.resetDeviceLock) {
-    target.registeredDeviceHash = undefined;
-    target.deviceDnaHash = undefined;
+    if (wasDeviceLocked) clearedFields.push('registeredDeviceHash');
+    if (wasDeviceDnaLocked) clearedFields.push('deviceDnaHash');
+    delete target.registeredDeviceHash;
+    delete target.deviceDnaHash;
     target.tokenVersion = (target.tokenVersion || 1) + 1;
     target.deviceResetCount = (target.deviceResetCount || 0) + 1;
-    actions.push('reset phone lock (lost phone recovery)');
+    actions.push(
+      clearedFields.length > 0
+        ? `reset phone lock (${clearedFields.join(', ')})`
+        : 'reset phone lock (no active bindings; sessions rotated)'
+    );
+  }
+  if (parsed.data.clearStrikesAndCooldown) {
+    target.spamStrikeTimestamps = [];
+    target.strikeCycleHits = [];
+    target.tradeCooldownUntil = undefined;
+    target.withdrawCooldownUntil = undefined;
+    target.withdrawCooldownReason = undefined;
+    actions.push('cleared strikes & cooldowns');
   }
   if (parsed.data.supportNotes !== undefined) {
     target.supportProfile = {
@@ -4790,7 +6783,12 @@ apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdmi
   });
 
   const updatedEntry = listAllUsersForAdmin().find((u) => u.id === target.id);
-  return res.json({ user: updatedEntry });
+  return res.json({
+    user: updatedEntry,
+    ...(parsed.data.resetDeviceLock
+      ? { wasDeviceLocked, wasDeviceDnaLocked, clearedFields }
+      : {}),
+  });
 });
 
 const AdminSwitchModeSchema = z.object({
@@ -4933,6 +6931,9 @@ apiRouter.post('/admin/escrows/:id/holding-action', requireAdmin, async (req: Au
         current.operatorDispatchedAt = now;
         current.status = 'COMPLETED';
 
+        if (current.fundingSource === 'OFFER_LOCKED') {
+          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
+        }
         await creditClaimableBalance(recipientId, current.currency, payoutAmount);
         if ((current.sellerServiceFeeAmount || 0) > 0) {
           await recordFeeRevenue({
@@ -4993,6 +6994,74 @@ const AdminForceActionSchema = z.object({
   notes: z.string().max(400).optional(),
 });
 
+apiRouter.post('/admin/escrows/:id/verify-receipt', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const escrow = findEscrowById(req.params.id);
+  if (!escrow) return res.status(404).json({ error: 'Escrow not found.' });
+  if (!escrow.proofReference) {
+    return res.status(400).json({ error: 'No payment reference submitted for this escrow yet.' });
+  }
+  const isP2POrder = escrow.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  const expectedEtbTotal = isP2POrder
+    ? Number((escrow.fiatEquivalentEtb || 0).toFixed(2))
+    : Number((escrow.amount + escrow.feeAmount).toFixed(2));
+  const urlToCheck =
+    escrow.receiptVerificationUrl ||
+    buildReceiptVerificationUrl(
+      escrow.paymentRail,
+      escrow.proofReference,
+      escrow.sellerReceivingRails?.cbeAccount
+    );
+  const receiptVerification = await verifyOfficialReceiptForEscrow({
+    rail: escrow.paymentRail,
+    reference: escrow.proofReference,
+    rawReceiptUrl: urlToCheck,
+    expectedAmountEtb: expectedEtbTotal,
+    expectedReceiverAccount:
+      escrow.settlementMode === 'OPERATOR_HOLDING'
+        ? escrow.operatorHoldingAccountSnapshot?.accountNumber
+        : escrow.paymentRail === 'TELEBIRR'
+        ? escrow.sellerReceivingRails?.telebirr
+        : escrow.sellerReceivingRails?.cbeAccount,
+    expectedReceiverName:
+      escrow.settlementMode === 'OPERATOR_HOLDING'
+        ? escrow.operatorHoldingAccountSnapshot?.accountName
+        : escrow.sellerName,
+    expectedSenderName: escrow.buyerName,
+    orderCreatedAtIso: escrow.createdAt,
+  });
+  const updated = await withEscrowLock(escrow.id, async () => {
+    const cur = findEscrowById(escrow.id);
+    if (!cur) return escrow;
+    cur.receiptVerificationUrl = urlToCheck;
+    cur.receiptVerification = receiptVerification;
+    cur.updatedAt = new Date().toISOString();
+    cur.auditLogs.unshift({
+      id: crypto.randomUUID(),
+      escrowId: cur.id,
+      actorId: 'admin_operator',
+      actorName: 'Admin Receipt Verification',
+      action:
+        receiptVerification.status === 'VERIFIED'
+          ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+          : receiptVerification.status === 'MISMATCH'
+          ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+          : 'ETB_RECEIPT_PORTAL_CHECKED',
+      ipAddress: getRequestIp(req),
+      metadata: {
+        status: receiptVerification.status,
+        source: receiptVerification.source,
+        checks: receiptVerification.checks,
+        mismatchReasons: receiptVerification.mismatchReasons,
+        adminInitiated: true,
+      },
+      createdAt: cur.updatedAt,
+    });
+    await saveEscrow(cur);
+    return cur;
+  });
+  return res.json({ escrow: updated, receiptVerification });
+});
+
 apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
   const parsed = AdminForceActionSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -5030,21 +7099,12 @@ apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: Auth
         current.proofNotes = note;
         current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
       } else if (parsed.data.action === 'FORCE_REFUND_BUYER') {
-        const funderId = isP2P ? current.sellerId : current.buyerId;
-        const isAdditiveLegacyEtb =
-          current.currency === 'ETB' &&
-          current.sellerServiceFeeAmount === undefined &&
-          current.netRecipientAmount === current.amount;
-        const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
         current.status = 'REFUNDED';
         if (current.settlementMode === 'OPERATOR_HOLDING') {
           current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
           current.operatorDispatchedAt = now;
         }
-        await creditClaimableBalance(funderId, current.currency, refundAmt);
-        if (isP2P && current.terms?.offerId) {
-          await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
-        }
+        await releaseLockedOrderFundsOnCancel(current);
       } else if (parsed.data.action === 'FORCE_RELEASE_PAYOUT') {
         const recipientId = isP2P ? current.buyerId : current.sellerId;
         const payoutAmount = current.netRecipientAmount ?? current.amount;
@@ -5052,6 +7112,9 @@ apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: Auth
         if (current.settlementMode === 'OPERATOR_HOLDING') {
           current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
           current.operatorDispatchedAt = now;
+        }
+        if (current.fundingSource === 'OFFER_LOCKED') {
+          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
         }
         await creditClaimableBalance(recipientId, current.currency, payoutAmount);
         if ((current.sellerServiceFeeAmount || 0) > 0) {
@@ -5169,6 +7232,87 @@ apiRouter.delete('/admin/sessions/:jti', requireAdmin, async (req: AuthedAdminRe
     adminSessions: listActiveAdminSessions(),
   });
 });
+
+let expirySweepRunning = false;
+
+/**
+ * Automatic 30-minute expiry sweeper:
+ * Cancels unpaid P2P orders past fundingDeadline, returns seller's locked crypto immediately,
+ * records buyer's unpaid strike, and notifies both parties on Telegram if linked.
+ */
+export async function sweepExpiredUnpaidP2POrders(): Promise<number> {
+  if (expirySweepRunning) return 0;
+  expirySweepRunning = true;
+  let expiredCount = 0;
+  try {
+    const nowMs = Date.now();
+    const candidates = listAllEscrows().filter((e) => {
+      if (e.nicheCategory !== 'P2P_CRYPTO_EXCHANGE') return false;
+      if (e.status !== 'FUNDED') return false;
+      if (
+        e.settlementMode === 'OPERATOR_HOLDING' &&
+        (e.operatorHoldingStage === 'HELD_BY_OPERATOR' ||
+          e.operatorHoldingStage === 'DISPATCHED_TO_RECIPIENT')
+      ) {
+        return false;
+      }
+      const deadlineMs = Date.parse(e.fundingDeadline);
+      return Number.isFinite(deadlineMs) && nowMs > deadlineMs;
+    });
+
+    for (const candidate of candidates) {
+      await withEscrowLock(candidate.id, async () => {
+        const current = findEscrowById(candidate.id);
+        if (!current || current.status !== 'FUNDED') return;
+        const deadlineMs = Date.parse(current.fundingDeadline);
+        if (!Number.isFinite(deadlineMs) || Date.now() <= deadlineMs) return;
+
+        const nowIso = new Date().toISOString();
+        current.status = 'REFUNDED';
+        current.updatedAt = nowIso;
+        await releaseLockedOrderFundsOnCancel(current);
+        const strike = await recordBuyerSpamStrike(
+          current.buyerId,
+          `Order ${current.id} auto-expired unpaid past 30-minute window`,
+          'system-auto-sweeper'
+        );
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: 'system_sweeper',
+          actorName: 'Auto-Expiry Guard',
+          action: 'ESCROW_AUTO_EXPIRED_UNPAID',
+          ipAddress: 'system',
+          metadata: {
+            strikesIn24h: strike.strikesIn24h,
+            cooldownMinutes: strike.cooldownMinutes,
+            bannedNow: strike.bannedNow,
+          },
+          createdAt: nowIso,
+        });
+        await saveEscrow(current);
+        expiredCount += 1;
+
+        notifyUserTelegram(
+          current.sellerId,
+          `Ethio-Escrow Alert: Trade ${current.id} expired unpaid after 30 minutes. Your ${current.amount} ${current.currency} has been automatically unlocked.`
+        );
+        notifyUserTelegram(
+          current.buyerId,
+          `Ethio-Escrow Alert: Trade ${current.id} expired unpaid and was closed automatically.\n${strike.message}`
+        );
+      });
+    }
+  } finally {
+    expirySweepRunning = false;
+  }
+  return expiredCount;
+}
+
+const expirySweepTimer = setInterval(() => {
+  void sweepExpiredUnpaidP2POrders().catch(() => {});
+}, 60_000);
+expirySweepTimer.unref?.();
 
 // Load plug-in backend features added under src/server/features/
 registerCustomFeatures(apiRouter);

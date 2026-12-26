@@ -53,7 +53,6 @@ const sqlClient = pool
         (await pool.query(text, params)).rows,
     }
   : null;
-
 const dataDir = process.env.ETHIO_ESCROW_DATA_DIR?.trim() || path.resolve(process.cwd(), 'data');
 const jsonDbPath = path.join(dataDir, 'ethio-escrow-db.json');
 const sqliteDbPath = path.join(dataDir, 'ethio-escrow.db');
@@ -67,313 +66,31 @@ let lastObservedDiskMtimeMs = 0;
 let lastRemoteUpdatedAtMs = 0;
 let lastRemoteSyncAttemptMs = 0;
 let remoteSyncInFlight: Promise<void> | null = null;
+let needsMigrationPersist = false;
 
-function localHashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
-  const salt = existingSalt || crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return { hash: derived, salt };
-}
+const SYNTHETIC_SEED_USER_IDS = new Set([
+  'usr_client_selam',
+  'usr_merchant_addisfx',
+  'usr_arb_council',
+]);
 
-function localCanonicalTermsHash(input: {
-  title: string;
-  nicheCategory: string;
-  terms: Record<string, string>;
-  currency: string;
-  amount: number;
-  buyerId: string;
-  sellerId: string;
-}): string {
-  const sortedTerms = Object.keys(input.terms)
-    .sort()
-    .reduce<Record<string, string>>((acc, k) => {
-      acc[k] = input.terms[k];
-      return acc;
-    }, {});
+const SYNTHETIC_SEED_OFFER_IDS = new Set([
+  'p2p_usdt_poly_1',
+  'p2p_usdc_arb_1',
+  'p2p_eth_trc_buy_1',
+  'p2p_btc_1',
+]);
 
-  const canonical = JSON.stringify({
-    amount: input.amount.toFixed(8),
-    buyerId: input.buyerId,
-    currency: input.currency,
-    nicheCategory: input.nicheCategory,
-    sellerId: input.sellerId,
-    terms: sortedTerms,
-    title: input.title,
-  });
+const SYNTHETIC_SEED_ESCROW_IDS = new Set(['ESC-2026-1042']);
 
-  return '0x' + crypto.createHash('sha256').update(canonical).digest('hex');
-}
-
-function buildDefaultHoldingAccounts(now: string): OperatorHoldingAccount[] {
-  return [
-    {
-      id: 'hold_telebirr_main',
-      label: 'Operator Telebirr Holding Desk',
-      rail: 'TELEBIRR',
-      accountName: 'Ethio-Escrow Clearing Desk',
-      accountNumber: '+251 900 000 000',
-      notes: 'Include the EE-XXXX-XXXX memo code when sending to operator holding.',
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'hold_cbe_main',
-      label: 'Operator CBE Clearing Account',
-      rail: 'CBE_TRANSFER',
-      accountName: 'Ethio-Escrow Clearing PLC',
-      accountNumber: '1000492019482',
-      notes: 'Commercial Bank of Ethiopia holding ledger for verified high-value escrows.',
-      isActive: false,
-      createdAt: now,
-    },
-  ];
-}
+const SYNTHETIC_PLACEHOLDER_HOLDING_NUMBERS = new Set([
+  '+251 900 000 000',
+  '+251900000000',
+  '1000492019482',
+]);
 
 function buildInitialState(): DatabaseState {
   const now = new Date().toISOString();
-  const demoPass = localHashPassword('EthioDemo@2026');
-  const merchantPass = localHashPassword('AddisFX@2026');
-  const arbPass = localHashPassword('Arbitrator@2026');
-
-  const users: Record<string, UserRecord> = {
-    usr_client_selam: {
-      id: 'usr_client_selam',
-      identifier: 'selam@ethioescrow.et',
-      fullName: 'Selamawit Tadesse',
-      role: 'TRADER',
-      walletAddress: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
-      walletVerified: true,
-      receivingRails: {
-        telebirr: '+251911245890',
-        cbeAccount: '1000284910294',
-        dashen: '50192837461',
-      },
-      supportProfile: {
-        phoneNumber: '+251911245890',
-        cityRegion: 'Addis Ababa / Bole',
-        telegramHandle: '@selam_tadesse',
-        idDocumentType: 'FAYDA',
-        idNumberRef: 'FAY-8841-2026',
-        supportConsent: true,
-        updatedAt: now,
-      },
-      kycTier: 1,
-      totpEnabled: false,
-      passwordHash: demoPass.hash,
-      passwordSalt: demoPass.salt,
-      tokenVersion: 1,
-      ratingAvg: 4.95,
-      completedCount: 18,
-      createdAt: now,
-    },
-    usr_merchant_addisfx: {
-      id: 'usr_merchant_addisfx',
-      identifier: 'addisfx@ethioescrow.et',
-      fullName: 'AddisFX Verified Liquidity',
-      role: 'MERCHANT',
-      walletAddress: '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC',
-      walletVerified: true,
-      receivingRails: {
-        telebirr: '+251912990112',
-        cbeBirr: '+251912990112',
-        cbeAccount: '1000112233445',
-        abyssinia: '88291034',
-        dashen: '55102938471',
-        awash: '0132098765400',
-        coopBank: '1000084756321',
-        oromiaBank: '1049283746501',
-        tsehayBank: '2019485726101',
-        mpesa: '+251712990112',
-      },
-      supportProfile: {
-        phoneNumber: '+251912990112',
-        cityRegion: 'Addis Ababa / Kazanchis',
-        telegramHandle: '@addisfx_desk',
-        idDocumentType: 'PASSPORT',
-        idNumberRef: 'EP-449102',
-        supportConsent: true,
-        updatedAt: now,
-      },
-      kycTier: 2,
-      totpEnabled: false,
-      passwordHash: merchantPass.hash,
-      passwordSalt: merchantPass.salt,
-      tokenVersion: 1,
-      ratingAvg: 4.98,
-      completedCount: 312,
-      createdAt: now,
-    },
-    usr_arb_council: {
-      id: 'usr_arb_council',
-      identifier: 'arbitrator@ethioescrow.et',
-      fullName: 'Hana Girma (Lead Arbitrator)',
-      role: 'ARBITRATOR',
-      walletAddress: '0x90F79bf6EB2c4f870365E785982E1f101E93b906',
-      walletVerified: true,
-      receivingRails: {
-        telebirr: '+251911550088',
-        cbeAccount: '1000998877665',
-      },
-      kycTier: 2,
-      totpEnabled: false,
-      passwordHash: arbPass.hash,
-      passwordSalt: arbPass.salt,
-      tokenVersion: 1,
-      ratingAvg: 5.0,
-      completedCount: 94,
-      createdAt: now,
-    },
-  };
-
-  const p2pOffers: P2POfferRecord[] = [
-    {
-      id: 'p2p_usdt_poly_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 6,
-      side: 'SELL_CRYPTO',
-      cryptoAsset: 'USDT',
-      chain: 'Polygon',
-      priceEtbPerUnit: 132.5,
-      minEtb: 2500,
-      maxEtb: 450000,
-      availableCrypto: 18500,
-      paymentMethods: [
-        'TELEBIRR',
-        'CBE_TRANSFER',
-        'CBE_BIRR',
-        'DASHEN_AMOLE',
-        'AWASH_BIRR',
-        'ABYSSINIA',
-        'COOP_BANK',
-        'OROMIA_BANK',
-        'TSEHAY_BANK',
-        'MPESA_ETHIOPIA',
-      ],
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'p2p_usdc_arb_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 7,
-      side: 'SELL_CRYPTO',
-      cryptoAsset: 'USDC',
-      chain: 'Arbitrum',
-      priceEtbPerUnit: 132.2,
-      minEtb: 3000,
-      maxEtb: 300000,
-      availableCrypto: 12000,
-      paymentMethods: [
-        'CBE_TRANSFER',
-        'TELEBIRR',
-        'DASHEN_AMOLE',
-        'COOP_BANK',
-        'OROMIA_BANK',
-        'TSEHAY_BANK',
-      ],
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'p2p_eth_trc_buy_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 8,
-      side: 'BUY_CRYPTO',
-      cryptoAsset: 'USDT',
-      chain: 'Tron TRC-20',
-      priceEtbPerUnit: 129.8,
-      minEtb: 5000,
-      maxEtb: 500000,
-      availableCrypto: 25000,
-      paymentMethods: ['TELEBIRR', 'CBE_TRANSFER', 'AWASH_BIRR', 'ABYSSINIA', 'DASHEN_AMOLE'],
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'p2p_btc_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 12,
-      side: 'SELL_CRYPTO',
-      cryptoAsset: 'BTC',
-      chain: 'Ethereum',
-      priceEtbPerUnit: 11850000,
-      minEtb: 15000,
-      maxEtb: 1500000,
-      availableCrypto: 0.85,
-      paymentMethods: ['CBE_TRANSFER', 'DASHEN_AMOLE', 'ABYSSINIA', 'AWASH_BIRR', 'ZEMEN_BANK'],
-      isActive: true,
-      createdAt: now,
-    },
-  ];
-
-  const sampleEscrowId = 'ESC-2026-1042';
-  const sampleTerms = {
-    deliverable: 'Full React + SaaS payment dashboard milestone delivery',
-    inspectionWindow: '72 hours post-submission',
-    acceptanceCriteria: 'Clean repository commit + passing verification checklist',
-  };
-
-  const sampleEscrow: EscrowOrderRecord = {
-    id: sampleEscrowId,
-    onchainEscrowId: 1001,
-    buyerId: 'usr_client_selam',
-    buyerName: 'Selamawit Tadesse',
-    sellerId: 'usr_merchant_addisfx',
-    sellerName: 'AddisFX Verified Liquidity',
-    sellerReceivingRails: users.usr_merchant_addisfx.receivingRails,
-    nicheCategory: 'FREELANCE_SOFTWARE',
-    title: 'Addis FinTech Portal Phase-2 UI Delivery',
-    terms: sampleTerms,
-    termsHash: localCanonicalTermsHash({
-      title: 'Addis FinTech Portal Phase-2 UI Delivery',
-      nicheCategory: 'FREELANCE_SOFTWARE',
-      terms: sampleTerms,
-      currency: 'ETB',
-      amount: 45000,
-      buyerId: 'usr_client_selam',
-      sellerId: 'usr_merchant_addisfx',
-    }),
-    currency: 'ETB',
-    amount: 45000,
-    feeAmount: 450,
-    sellerServiceFeeRate: 0.01,
-    sellerServiceFeeAmount: 450,
-    netRecipientAmount: 44550,
-    paymentRail: 'CBE_TRANSFER',
-    settlementMode: 'DIRECT_P2P',
-    operatorHoldingStage: 'NONE',
-    etbPaymentMemo: 'EE-1042-A8C1',
-    custodyVerification: 'LEDGER_RESERVED',
-    status: 'FUNDED',
-    fundingDeadline: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
-    createdAt: now,
-    updatedAt: now,
-    auditLogs: [
-      {
-        id: crypto.randomUUID(),
-        escrowId: sampleEscrowId,
-        actorId: 'usr_client_selam',
-        actorName: 'Selamawit Tadesse',
-        action: 'ESCROW_CREATED_AND_FUNDED',
-        ipAddress: '127.0.0.1',
-        metadata: { amount: 45000, currency: 'ETB', feeRate: 0.01 },
-        createdAt: now,
-      },
-    ],
-  };
-
-  const holdingAccounts = buildDefaultHoldingAccounts(now);
 
   const adminSettings: PlatformAdminSettings = {
     defaultSettlementMode: 'DIRECT_P2P',
@@ -384,36 +101,24 @@ function buildInitialState(): DatabaseState {
     allowAnyAdminDevice: true,
     platformFrozen: false,
     platformFreezeReason: '',
-    allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO !== 'false',
-    activeHoldingAccountId: holdingAccounts[0].id,
-    holdingAccounts,
+    allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true',
+    sandboxDemoPolicyVersion: 1,
+    seedDataPurgedVersion: 1,
+    activeHoldingAccountId: undefined,
+    holdingAccounts: [],
     passkeys: [],
     masterEnrollmentLocked: false,
-    feePolicyVersion: 3,
+    feePolicyVersion: 4,
     updatedAt: now,
   };
 
   return {
-    nextOnchainId: 1002,
-    users,
-    p2pOffers,
-    escrows: {
-      [sampleEscrowId]: sampleEscrow,
-    },
-    claimableBalances: {
-      usr_client_selam: {
-        ETB: 75000,
-        USDT: 1250,
-        USDC: 450,
-        ETH: 0.35,
-        BTC: 0.015,
-      },
-      usr_merchant_addisfx: {
-        ETB: 180000,
-        USDT: 4500,
-        USDC: 1500,
-      },
-    },
+    nextOnchainId: 1001,
+    users: {},
+    p2pOffers: [],
+    escrows: {},
+    claimableBalances: {},
+    lockedBalances: {},
     withdrawals: [],
     idempotency: {},
     smsBridgeEvents: [],
@@ -435,6 +140,7 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   if (!Array.isArray(s.p2pOffers)) s.p2pOffers = [];
   if (!s.escrows) s.escrows = {};
   if (!s.claimableBalances) s.claimableBalances = {};
+  if (!s.lockedBalances) s.lockedBalances = {};
   if (!Array.isArray(s.withdrawals)) s.withdrawals = [];
   if (!s.idempotency) s.idempotency = {};
   if (!Array.isArray(s.smsBridgeEvents)) s.smsBridgeEvents = [];
@@ -447,7 +153,6 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   if (!s.depositIntents) s.depositIntents = {};
 
   if (!s.adminSettings) {
-    const holdingAccounts = buildDefaultHoldingAccounts(now);
     s.adminSettings = {
       defaultSettlementMode: 'DIRECT_P2P',
       allowUserModeSelection: true,
@@ -457,9 +162,11 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
       allowAnyAdminDevice: true,
       platformFrozen: false,
       platformFreezeReason: '',
-      allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO !== 'false',
-      activeHoldingAccountId: holdingAccounts[0].id,
-      holdingAccounts,
+      allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true',
+      sandboxDemoPolicyVersion: 1,
+      seedDataPurgedVersion: 1,
+      activeHoldingAccountId: undefined,
+      holdingAccounts: [],
       passkeys: [],
       masterEnrollmentLocked: false,
       feePolicyVersion: 4,
@@ -470,9 +177,8 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   const cfg = s.adminSettings;
   if (!Array.isArray(cfg.passkeys)) cfg.passkeys = [];
   if (!Array.isArray(cfg.feeCollectionWallets)) cfg.feeCollectionWallets = [];
-  if (!Array.isArray(cfg.holdingAccounts) || cfg.holdingAccounts.length === 0) {
-    cfg.holdingAccounts = buildDefaultHoldingAccounts(now);
-    cfg.activeHoldingAccountId = cfg.holdingAccounts[0].id;
+  if (!Array.isArray(cfg.holdingAccounts)) {
+    cfg.holdingAccounts = [];
   }
   if (!cfg.adminSecurityLevel) {
     cfg.adminSecurityLevel = 'OPEN';
@@ -480,8 +186,87 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   if (cfg.allowAnyAdminDevice === undefined) {
     cfg.allowAnyAdminDevice = true;
   }
+  if ((cfg.sandboxDemoPolicyVersion || 0) < 1) {
+    cfg.allowSandboxDemo = process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true';
+    cfg.sandboxDemoPolicyVersion = 1;
+    needsMigrationPersist = true;
+  }
   if (cfg.allowSandboxDemo === undefined) {
-    cfg.allowSandboxDemo = process.env.ETHIO_ESCROW_ENABLE_DEMO !== 'false';
+    cfg.allowSandboxDemo = process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true';
+  }
+
+  // One-time safe cleanup: purge synthetic seed offers, sample escrow, fake balances,
+  // unedited placeholder holding numbers, and unused seed accounts from existing Railway/local DBs.
+  // NEVER touches real users, real offers, real escrows, or real operator accounts.
+  if ((cfg.seedDataPurgedVersion || 0) < 1) {
+    const beforeOffers = s.p2pOffers.length;
+    s.p2pOffers = s.p2pOffers.filter(
+      (o) =>
+        !SYNTHETIC_SEED_OFFER_IDS.has(o.id) &&
+        !SYNTHETIC_SEED_USER_IDS.has(o.merchantId) &&
+        o.merchantName !== 'AddisFX Verified Liquidity'
+    );
+    if (s.p2pOffers.length !== beforeOffers) {
+      needsMigrationPersist = true;
+    }
+
+    for (const [escId, esc] of Object.entries(s.escrows)) {
+      const bothSynthetic =
+        SYNTHETIC_SEED_USER_IDS.has(esc.buyerId) && SYNTHETIC_SEED_USER_IDS.has(esc.sellerId);
+      if (SYNTHETIC_SEED_ESCROW_IDS.has(escId) || bothSynthetic) {
+        delete s.escrows[escId];
+        needsMigrationPersist = true;
+      }
+    }
+
+    // Track seed IDs referenced by any REAL trade so we never break real history
+    const referencedSeedIds = new Set<string>();
+    for (const esc of Object.values(s.escrows)) {
+      if (SYNTHETIC_SEED_USER_IDS.has(esc.buyerId)) referencedSeedIds.add(esc.buyerId);
+      if (SYNTHETIC_SEED_USER_IDS.has(esc.sellerId)) referencedSeedIds.add(esc.sellerId);
+    }
+    for (const w of s.withdrawals) {
+      if (SYNTHETIC_SEED_USER_IDS.has(w.userId)) referencedSeedIds.add(w.userId);
+    }
+    for (const tr of s.cryptoTransfers) {
+      if (SYNTHETIC_SEED_USER_IDS.has(tr.userId)) referencedSeedIds.add(tr.userId);
+      if (tr.recipientUserId && SYNTHETIC_SEED_USER_IDS.has(tr.recipientUserId)) {
+        referencedSeedIds.add(tr.recipientUserId);
+      }
+    }
+
+    for (const seedId of SYNTHETIC_SEED_USER_IDS) {
+      if (!referencedSeedIds.has(seedId)) {
+        if (s.users[seedId]) {
+          delete s.users[seedId];
+          needsMigrationPersist = true;
+        }
+        if (s.claimableBalances[seedId]) {
+          delete s.claimableBalances[seedId];
+          needsMigrationPersist = true;
+        }
+      } else if (s.users[seedId]) {
+        // Release any device locks from legacy seed accounts without deleting real trade refs
+        delete s.users[seedId].registeredDeviceHash;
+        delete s.users[seedId].deviceDnaHash;
+        needsMigrationPersist = true;
+      }
+    }
+
+    // Remove only UNEDITED fake placeholder holding accounts (+251 900 000 000 / 1000492019482)
+    const beforeHoldings = cfg.holdingAccounts.length;
+    cfg.holdingAccounts = cfg.holdingAccounts.filter((acc) => {
+      const compact = (acc.accountNumber || '').replace(/\s+/g, '');
+      return !SYNTHETIC_PLACEHOLDER_HOLDING_NUMBERS.has(acc.accountNumber) && !SYNTHETIC_PLACEHOLDER_HOLDING_NUMBERS.has(compact);
+    });
+    if (cfg.holdingAccounts.length !== beforeHoldings) {
+      cfg.activeHoldingAccountId = cfg.holdingAccounts[0]?.id;
+      needsMigrationPersist = true;
+    }
+
+    cfg.seedDataPurgedVersion = 1;
+    cfg.updatedAt = now;
+    needsMigrationPersist = true;
   }
 
   if ((cfg.feePolicyVersion || 1) < 4) {
@@ -560,7 +345,7 @@ function writeLocalStateSync(snapshot: DatabaseState): void {
 
 let state: DatabaseState = normalizeDatabaseState(readLocalStateSync() || buildInitialState());
 lastObservedDiskMtimeMs = getLatestDiskMtimeMs();
-if (!readLocalStateSync()) {
+if (!readLocalStateSync() || needsMigrationPersist) {
   writeLocalStateSync(state);
 }
 
@@ -646,7 +431,11 @@ async function loadStateFromNeon(): Promise<DatabaseState | null> {
       if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
     }
     return state;
-  } catch {
+  } catch (err) {
+    console.error(
+      '[store] Failed to load state from remote Postgres:',
+      err instanceof Error ? err.message : String(err)
+    );
     return null;
   }
 }
@@ -661,7 +450,17 @@ function ensureInit(): Promise<void> {
         if (remote) {
           state = remote;
           writeLocalStateSync(state);
+          if (needsMigrationPersist) {
+            needsMigrationPersist = false;
+            await persistState();
+          }
+        } else {
+          // Transient cold-start error on Railway Postgres — retry on next request instead of staying stuck on local empty state
+          initPromise = null;
         }
+      } else if (needsMigrationPersist) {
+        needsMigrationPersist = false;
+        writeLocalStateSync(state);
       }
     })();
   }
@@ -672,7 +471,7 @@ export async function syncStateFromRemoteIfStale(force = false): Promise<void> {
   if (!sqlClient) return;
   await ensureInit();
   const nowMs = Date.now();
-  if (!force && nowMs - lastRemoteSyncAttemptMs < 1500) {
+  if (!force && neonReady && nowMs - lastRemoteSyncAttemptMs < 1500) {
     return;
   }
   if (remoteSyncInFlight) {
@@ -755,7 +554,11 @@ async function persistState(): Promise<void> {
         const ts = new Date(writtenRows[0].updated_at).getTime();
         if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
       }
-    } catch {
+    } catch (err) {
+      console.error(
+        '[store] Failed to persist state to remote Postgres (kept local copy only):',
+        err instanceof Error ? err.message : String(err)
+      );
       // keep local state
     }
   });
@@ -839,6 +642,7 @@ export async function deleteUserAccount(userId: string): Promise<void> {
   await ensureInit();
   delete state.users[userId];
   delete state.claimableBalances[userId];
+  if (state.lockedBalances) delete state.lockedBalances[userId];
   if (state.linkedDestinations) delete state.linkedDestinations[userId];
   if (state.depositIntents) delete state.depositIntents[userId];
   state.p2pOffers = state.p2pOffers.filter((o) => o.merchantId !== userId);
@@ -890,13 +694,14 @@ export async function toggleP2POfferByAdmin(offerId: string, isActive: boolean):
 
 export async function deleteP2POfferByAdmin(offerId: string): Promise<boolean> {
   await ensureInit();
-  const before = state.p2pOffers.length;
-  state.p2pOffers = state.p2pOffers.filter((o) => o.id !== offerId);
-  if (state.p2pOffers.length < before) {
-    await persistState();
-    return true;
+  const offer = state.p2pOffers.find((o) => o.id === offerId);
+  if (!offer) return false;
+  if (offer.side === 'SELL_CRYPTO' && offer.lockedByOffer && offer.availableCrypto > 0) {
+    await unlockBalanceFromOffer(offer.merchantId, offer.cryptoAsset, offer.availableCrypto);
   }
-  return false;
+  state.p2pOffers = state.p2pOffers.filter((o) => o.id !== offerId);
+  await persistState();
+  return true;
 }
 
 export async function deleteP2POffer(offerId: string): Promise<void> {
@@ -906,12 +711,36 @@ export async function deleteP2POffer(offerId: string): Promise<void> {
 }
 
 export async function adjustP2POfferLiquidity(offerId: string, delta: number): Promise<void> {
-  await ensureInit();
-  const offer = state.p2pOffers.find((o) => o.id === offerId);
-  if (offer) {
-    offer.availableCrypto = Math.max(0, Number((offer.availableCrypto + delta).toFixed(8)));
+  await withEscrowLock(`offer:${offerId}`, async () => {
+    await ensureInit();
+    const offer = state.p2pOffers.find((o) => o.id === offerId);
+    if (offer) {
+      offer.availableCrypto = Math.max(0, Number((offer.availableCrypto + delta).toFixed(8)));
+      if (offer.lockedByOffer) {
+        offer.lockedCryptoAmount = offer.availableCrypto;
+      }
+      await persistState();
+    }
+  });
+}
+
+export async function reserveP2POfferLiquidity(
+  offerId: string,
+  amount: number
+): Promise<{ ok: boolean; remaining: number }> {
+  return withEscrowLock(`offer:${offerId}`, async () => {
+    await ensureInit();
+    const offer = state.p2pOffers.find((o) => o.id === offerId && o.isActive);
+    if (!offer || !Number.isFinite(amount) || amount <= 0 || amount > offer.availableCrypto + 1e-12) {
+      return { ok: false, remaining: offer?.availableCrypto ?? 0 };
+    }
+    offer.availableCrypto = Math.max(0, Number((offer.availableCrypto - amount).toFixed(8)));
+    if (offer.lockedByOffer) {
+      offer.lockedCryptoAmount = offer.availableCrypto;
+    }
     await persistState();
-  }
+    return { ok: true, remaining: offer.availableCrypto };
+  });
 }
 
 export async function applyUserRating(targetUserId: string, score: number): Promise<void> {
@@ -1006,6 +835,109 @@ export function allocateOnchainId(): number {
 
 export function getClaimableBalances(userId: string): Partial<Record<CurrencyCode, number>> {
   return { ...(state.claimableBalances[userId] || {}) };
+}
+
+export function getLockedBalances(userId: string): Partial<Record<CurrencyCode, number>> {
+  return { ...((state.lockedBalances || {})[userId] || {}) };
+}
+
+export function getUserBalanceBreakdown(userId: string): {
+  available: Partial<Record<CurrencyCode, number>>;
+  lockedInOffers: Partial<Record<CurrencyCode, number>>;
+  lockedInEscrows: Partial<Record<CurrencyCode, number>>;
+  lockedTotal: Partial<Record<CurrencyCode, number>>;
+} {
+  const available = getClaimableBalances(userId);
+  const lockedInOffers: Partial<Record<CurrencyCode, number>> = {};
+  const lockedInEscrows: Partial<Record<CurrencyCode, number>> = {};
+  for (const offer of state.p2pOffers) {
+    if (offer.merchantId === userId && offer.side === 'SELL_CRYPTO' && offer.lockedByOffer && offer.availableCrypto > 0) {
+      lockedInOffers[offer.cryptoAsset] = Number(
+        ((lockedInOffers[offer.cryptoAsset] || 0) + offer.availableCrypto).toFixed(8)
+      );
+    }
+  }
+  for (const esc of Object.values(state.escrows)) {
+    if (
+      esc.sellerId === userId &&
+      esc.fundingSource === 'OFFER_LOCKED' &&
+      (esc.status === 'CREATED' || esc.status === 'FUNDED' || esc.status === 'PROOF_SUBMITTED' || esc.status === 'DISPUTED')
+    ) {
+      lockedInEscrows[esc.currency] = Number(
+        ((lockedInEscrows[esc.currency] || 0) + esc.amount).toFixed(8)
+      );
+    }
+  }
+  const lockedTotal = getLockedBalances(userId);
+  return { available, lockedInOffers, lockedInEscrows, lockedTotal };
+}
+
+export async function lockBalanceForOffer(
+  userId: string,
+  currency: CurrencyCode,
+  amount: number
+): Promise<{ ok: boolean; available: number; locked: number }> {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return {
+      ok: false,
+      available: state.claimableBalances[userId]?.[currency] || 0,
+      locked: state.lockedBalances?.[userId]?.[currency] || 0,
+    };
+  }
+  return withUserLock(userId, async () => {
+    await ensureInit();
+    if (!state.claimableBalances[userId]) state.claimableBalances[userId] = {};
+    if (!state.lockedBalances) state.lockedBalances = {};
+    if (!state.lockedBalances[userId]) state.lockedBalances[userId] = {};
+    const avail = state.claimableBalances[userId]![currency] || 0;
+    const locked = state.lockedBalances[userId]![currency] || 0;
+    if (amount > avail + 1e-8) {
+      return { ok: false, available: avail, locked };
+    }
+    const nextAvail = Math.max(0, Number((avail - amount).toFixed(8)));
+    const nextLocked = Number((locked + amount).toFixed(8));
+    state.claimableBalances[userId]![currency] = nextAvail;
+    state.lockedBalances[userId]![currency] = nextLocked;
+    await persistState();
+    return { ok: true, available: nextAvail, locked: nextLocked };
+  });
+}
+
+export async function unlockBalanceFromOffer(
+  userId: string,
+  currency: CurrencyCode,
+  amount: number
+): Promise<void> {
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  await withUserLock(userId, async () => {
+    await ensureInit();
+    if (!state.claimableBalances[userId]) state.claimableBalances[userId] = {};
+    if (!state.lockedBalances) state.lockedBalances = {};
+    if (!state.lockedBalances[userId]) state.lockedBalances[userId] = {};
+    const avail = state.claimableBalances[userId]![currency] || 0;
+    const locked = state.lockedBalances[userId]![currency] || 0;
+    const toUnlock = Math.min(amount, locked);
+    if (toUnlock <= 0) return;
+    state.lockedBalances[userId]![currency] = Math.max(0, Number((locked - toUnlock).toFixed(8)));
+    state.claimableBalances[userId]![currency] = Number((avail + toUnlock).toFixed(8));
+    await persistState();
+  });
+}
+
+export async function consumeLockedOfferBalance(
+  userId: string,
+  currency: CurrencyCode,
+  amount: number
+): Promise<void> {
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  await withUserLock(userId, async () => {
+    await ensureInit();
+    if (!state.lockedBalances) state.lockedBalances = {};
+    if (!state.lockedBalances[userId]) state.lockedBalances[userId] = {};
+    const locked = state.lockedBalances[userId]![currency] || 0;
+    state.lockedBalances[userId]![currency] = Math.max(0, Number((locked - amount).toFixed(8)));
+    await persistState();
+  });
 }
 
 export async function creditClaimableBalance(userId: string, currency: CurrencyCode, amount: number): Promise<void> {
@@ -1547,6 +1479,95 @@ export function recordUserActivity(
   }
 }
 
+const SEED_ACCOUNT_IDS = new Set([
+  'usr_client_selam',
+  'usr_merchant_addisfx',
+  'usr_arb_council',
+]);
+
+function hasSavedReceivingRails(rails?: UserRecord['receivingRails']): boolean {
+  if (!rails) return false;
+  const directValues = [
+    rails.telebirr,
+    rails.cbeBirr,
+    rails.cbeAccount,
+    rails.abyssinia,
+    rails.dashen,
+    rails.awash,
+    rails.coopBank,
+    rails.oromiaBank,
+    rails.tsehayBank,
+    rails.mpesa,
+  ];
+  if (directValues.some((v) => typeof v === 'string' && v.trim().length > 0)) {
+    return true;
+  }
+  if (rails.otherBanks && Object.values(rails.otherBanks).some((v) => typeof v === 'string' && v.trim().length > 0)) {
+    return true;
+  }
+  return false;
+}
+
+export function isAccountIncompleteAndEmpty(userId: string): boolean {
+  const u = state.users[userId];
+  if (!u) return false;
+  if (SEED_ACCOUNT_IDS.has(u.id)) return false;
+  if (u.role === 'ARBITRATOR') return false;
+  if (u.kycTier >= 2) return false;
+  if (u.isFrozen || u.isBanned) return false;
+  if (u.walletVerified) return false;
+  if (u.supportProfile?.idNumberRef && u.supportProfile.idNumberRef.trim().length > 0) return false;
+  if (hasSavedReceivingRails(u.receivingRails)) return false;
+
+  const balances = getClaimableBalances(u.id);
+  const hasAnyBalance = Object.values(balances).some((val) => Number(val || 0) > 0);
+  if (hasAnyBalance) return false;
+
+  const hasEscrows = Object.values(state.escrows).some(
+    (e) => e.buyerId === u.id || e.sellerId === u.id
+  );
+  if (hasEscrows) return false;
+  if (listMerchantP2POffers(u.id).length > 0) return false;
+  if (listWithdrawals(u.id).length > 0) return false;
+  if (listCryptoTransfers(u.id).length > 0) return false;
+  if (listDepositIntents(u.id).length > 0) return false;
+  if (listLinkedDestinations(u.id).length > 0) return false;
+
+  return true;
+}
+
+export async function releaseAbandonedDeviceSetup(
+  oldUserId: string,
+  reason: string,
+  ipAddress?: string
+): Promise<boolean> {
+  await ensureInit();
+  const target = state.users[oldUserId];
+  if (!target || !isAccountIncompleteAndEmpty(oldUserId)) {
+    return false;
+  }
+  const hadDevice = Boolean(target.registeredDeviceHash);
+  const hadDna = Boolean(target.deviceDnaHash);
+  delete target.registeredDeviceHash;
+  delete target.deviceDnaHash;
+  target.tokenVersion = (target.tokenVersion || 1) + 1;
+  target.abandonedResetCount = (target.abandonedResetCount || 0) + 1;
+  target.setupReleasedAt = new Date().toISOString();
+  recordUserActivity(
+    target,
+    'ABANDONED_SETUP_REPLACED',
+    `Released empty unfinished setup device link (${[
+      hadDevice ? 'deviceKey' : '',
+      hadDna ? 'deviceDna' : '',
+    ]
+      .filter(Boolean)
+      .join(', ') || 'none'}): ${reason}`.slice(0, 260),
+    ipAddress
+  );
+  await persistState();
+  return true;
+}
+
 function buildAdminUserEntry(u: UserRecord) {
   const userEscrows = Object.values(state.escrows).filter(
     (e) => e.buyerId === u.id || e.sellerId === u.id
@@ -1574,6 +1595,11 @@ function buildAdminUserEntry(u: UserRecord) {
     supportProfile: u.supportProfile || {},
     kycTier: u.kycTier,
     totpEnabled: u.totpEnabled,
+    hasRecoveryCode: Boolean(u.recoveryCodeHash && u.recoveryCodeSalt),
+    hasTelegramLinked: Boolean(u.telegramChatId),
+    telegramLinkedUsername: u.telegramUsername,
+    telegramLinkedAt: u.telegramLinkedAt,
+    passwordResetCount: u.passwordResetCount || 0,
     ratingAvg: u.ratingAvg,
     completedCount: u.completedCount,
     isFrozen: Boolean(u.isFrozen),
@@ -1581,12 +1607,25 @@ function buildAdminUserEntry(u: UserRecord) {
     isBanned: Boolean(u.isBanned),
     bannedReason: u.bannedReason,
     bannedAt: u.bannedAt,
+    spamStrikes24h: (u.spamStrikeTimestamps || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > Date.now() - 24 * 3600 * 1000
+    ).length,
+    strikeCycleHits7d: (u.strikeCycleHits || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > Date.now() - 7 * 24 * 3600 * 1000
+    ).length,
+    tradeCooldownUntil: u.tradeCooldownUntil,
+    withdrawCooldownUntil: u.withdrawCooldownUntil,
+    withdrawCooldownReason: u.withdrawCooldownReason,
     lastLoginAt: u.lastLoginAt,
+    lastSeenAt: u.lastSeenAt || u.lastLoginAt,
     lastLoginIp: u.lastLoginIp,
     loginCount: u.loginCount || 0,
     deviceResetCount: u.deviceResetCount || 0,
+    abandonedResetCount: u.abandonedResetCount || 0,
+    setupReleasedAt: u.setupReleasedAt,
     deviceLocked: Boolean(u.registeredDeviceHash),
     deviceDnaLocked: Boolean(u.deviceDnaHash),
+    isIncompleteSetup: isAccountIncompleteAndEmpty(u.id),
     identityLockCounts: {
       phone: Boolean(u.identityHashes?.phoneHash),
       idDocument: Boolean(u.identityHashes?.idDocumentHash),
@@ -1609,6 +1648,58 @@ export function listAllUsersForAdmin() {
   return Object.values(state.users)
     .map((u) => buildAdminUserEntry(u))
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export function listGlobalActivityForAdmin(limit = 150) {
+  const items: Array<{
+    id: string;
+    source: 'USER_ACTION' | 'SECURITY_EVENT';
+    userId?: string;
+    userName?: string;
+    identifier?: string;
+    action: string;
+    details: string;
+    severity?: 'LOW' | 'HIGH' | 'CRITICAL';
+    ipAddress?: string;
+    createdAt: string;
+  }> = [];
+
+  for (const u of Object.values(state.users)) {
+    const log = Array.isArray(u.activityLog) ? u.activityLog : [];
+    for (const act of log) {
+      items.push({
+        id: `${u.id}:${act.id}`,
+        source: 'USER_ACTION',
+        userId: u.id,
+        userName: u.fullName,
+        identifier: u.identifier,
+        action: act.action,
+        details: act.details,
+        ipAddress: act.ipAddress,
+        createdAt: act.createdAt,
+      });
+    }
+  }
+
+  for (const ev of (state.securityEvents || []).slice(0, 120)) {
+    const matchedUser = ev.userId ? state.users[ev.userId] : undefined;
+    items.push({
+      id: `sec:${ev.id}`,
+      source: 'SECURITY_EVENT',
+      userId: ev.userId,
+      userName: matchedUser?.fullName,
+      identifier: matchedUser?.identifier,
+      action: ev.type,
+      details: ev.details,
+      severity: ev.severity,
+      ipAddress: ev.ipAddress,
+      createdAt: ev.createdAt,
+    });
+  }
+
+  return items
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, Math.max(10, Math.min(limit, 300)));
 }
 
 export function getUserFullDossierForAdmin(userId: string) {
@@ -1788,11 +1879,136 @@ export async function unbanUserAccount(userId: string): Promise<UserRecord | nul
   const user = state.users[userId];
   if (!user) return null;
   user.isBanned = false; user.bannedReason = undefined; user.bannedAt = undefined;
+  user.spamStrikeTimestamps = [];
+  user.strikeCycleHits = [];
+  user.tradeCooldownUntil = undefined;
   if (state.bannedEntities) {
     state.bannedEntities = state.bannedEntities.filter((b) => !(b.type === 'USER' && b.value === userId));
   }
   await persistState();
   return user;
+}
+
+export interface SpamStrikeResult {
+  strikesIn24h: number;
+  cooldownMinutes: number;
+  cooldownUntil?: string;
+  pausedBuyOffers: number;
+  bannedNow: boolean;
+  message: string;
+}
+
+/**
+ * Escalating 3-strike anti-spam ladder (per 24h rolling window):
+ *   Strike 1: warning + 15 min cooldown
+ *   Strike 2: final warning + 1 hour cooldown + pause active BUY_CRYPTO ads
+ *   Strike 3: 24 hour trade freeze + pause BUY_CRYPTO ads + Admin alert
+ *   Hitting 3 strikes twice in 7 days: permanent auto-ban
+ */
+export async function recordBuyerSpamStrike(
+  userId: string,
+  reason: string,
+  ipAddress: string
+): Promise<SpamStrikeResult> {
+  await ensureInit();
+  const user = state.users[userId];
+  if (!user) {
+    return { strikesIn24h: 0, cooldownMinutes: 0, pausedBuyOffers: 0, bannedNow: false, message: '' };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const dayAgoMs = nowMs - 24 * 3600 * 1000;
+  const weekAgoMs = nowMs - 7 * 24 * 3600 * 1000;
+
+  const recentStrikes = (user.spamStrikeTimestamps || []).filter(
+    (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > dayAgoMs
+  );
+  recentStrikes.push(nowIso);
+  user.spamStrikeTimestamps = recentStrikes;
+
+  const strikesIn24h = recentStrikes.length;
+  let cooldownMinutes = 0;
+  let pausedBuyOffers = 0;
+  let bannedNow = false;
+  let message = '';
+
+  const pauseUserBuyOffers = () => {
+    for (const offer of state.p2pOffers) {
+      if (offer.merchantId === userId && offer.side === 'BUY_CRYPTO' && offer.isActive) {
+        offer.isActive = false;
+        pausedBuyOffers += 1;
+      }
+    }
+  };
+
+  if (strikesIn24h === 1) {
+    cooldownMinutes = 15;
+    user.tradeCooldownUntil = new Date(nowMs + cooldownMinutes * 60 * 1000).toISOString();
+    message =
+      'Strike 1 of 3 today: Please only open trades you are ready to pay for. Your account has a 15-minute trading pause.';
+  } else if (strikesIn24h === 2) {
+    cooldownMinutes = 60;
+    user.tradeCooldownUntil = new Date(nowMs + cooldownMinutes * 60 * 1000).toISOString();
+    pauseUserBuyOffers();
+    message =
+      'Final warning (Strike 2 of 3 today): Your account has a 1-hour trading pause and any open Buy offers were paused. One more unpaid cancel today triggers a 24-hour freeze.';
+  } else {
+    const recentCycles = (user.strikeCycleHits || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > weekAgoMs
+    );
+    recentCycles.push(nowIso);
+    user.strikeCycleHits = recentCycles;
+    pauseUserBuyOffers();
+
+    if (recentCycles.length >= 2) {
+      bannedNow = true;
+      user.tradeCooldownUntil = undefined;
+      message =
+        'Account permanently banned: Repeated unpaid/spam order cancellations (hit 3 strikes twice in 7 days). Contact support if you believe this was a mistake.';
+      await banUserAccount(userId, 'Repeated P2P unpaid/spam order cancellations (2× 3-strike cycles in 7 days).');
+      await recordSecurityEvent({
+        severity: 'CRITICAL',
+        type: 'BUYER_SPAM_AUTO_BAN',
+        ipAddress,
+        userId,
+        path: '/api/escrows/transition',
+        details: `${user.fullName} auto-banned after hitting 3 unpaid/spam strikes twice in 7 days. Last reason: ${reason}`,
+        actionTaken: 'PERMANENT_BAN',
+      });
+    } else {
+      cooldownMinutes = 24 * 60;
+      user.tradeCooldownUntil = new Date(nowMs + cooldownMinutes * 60 * 1000).toISOString();
+      message =
+        'Strike 3 of 3 today: Trading is paused for 24 hours and your open Buy offers were paused. Admin has been notified. Repeating this within 7 days results in a permanent ban.';
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'BUYER_SPAM_24H_FREEZE',
+        ipAddress,
+        userId,
+        path: '/api/escrows/transition',
+        details: `${user.fullName} hit 3 unpaid/spam strikes in 24h (24h freeze applied). Last reason: ${reason}`,
+        actionTaken: 'BLOCKED',
+      });
+    }
+  }
+
+  recordUserActivity(
+    user,
+    bannedNow ? 'SPAM_AUTO_BAN' : `SPAM_STRIKE_${strikesIn24h}`,
+    `${reason}${cooldownMinutes ? ` (${cooldownMinutes}m pause)` : ''}`,
+    ipAddress
+  );
+  await persistState();
+
+  return {
+    strikesIn24h,
+    cooldownMinutes,
+    cooldownUntil: user.tradeCooldownUntil,
+    pausedBuyOffers,
+    bannedNow,
+    message,
+  };
 }
 
 export async function recordSecurityEvent(event: Omit<SecurityThreatEvent, 'id' | 'createdAt'>): Promise<SecurityThreatEvent> {
