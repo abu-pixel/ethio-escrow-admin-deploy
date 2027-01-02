@@ -5,13 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "tsx admin-server.ts",
-    "build": "vite build --config vite.admin.config.ts",
+    "build": "vite build --config vite.admin.config.ts && node -e \"require('fs').copyFileSync('dist-admin/admin.html','dist-admin/index.html')\"",
     "start": "node admin-server.ts",
     "preview": "vite preview --config vite.admin.config.ts",
     "desktop:run": "ETHIO_ESCROW_DESKTOP_APP=admin npx electron electron/main.cjs",
     "mobile:sync": "npm run build && npx @capacitor/cli sync",
     "admin:dev": "tsx admin-server.ts",
-    "admin:build": "vite build --config vite.admin.config.ts",
+    "admin:build": "npm run build",
     "admin:start": "node admin-server.ts",
     "clean": "rm -rf dist dist-admin server.js",
     "lint": "tsc --noEmit"
